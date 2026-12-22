@@ -3733,8 +3733,8 @@ class ScannerService : Service() {
                 val longSide = maxOf(rawBmp.width, rawBmp.height)
                 val scaleF = if (longSide > maxDim) maxDim.toFloat() / longSide else 1f
                 val bmp = if (scaleF < 1f) {
-                    android.graphics.Bitmap.createScaledBitmap(
-                        rawBmp, (rawBmp.width * scaleF).toInt(), (rawBmp.height * scaleF).toInt(), true
+                    MotifStore.smoothDownscale(
+                        rawBmp, (rawBmp.width * scaleF).toInt(), (rawBmp.height * scaleF).toInt()
                     )
                 } else rawBmp
                 handler.post {
@@ -3757,7 +3757,12 @@ class ScannerService : Service() {
             icon = IconView.Icon.BOLT
         ) { name ->
             scope.launch(Dispatchers.IO) {
-                val entry = MotifStore.addMotif(this@ScannerService, name, bmp)
+                val entry = try {
+                    MotifStore.addMotif(this@ScannerService, name, bmp)
+                } catch (e: Exception) {
+                    handler.post { showThemedInfo(title = "Gagal Menyimpan", message = "${e.message}", icon = IconView.Icon.BOLT) }
+                    return@launch
+                }
                 val err = MotifStore.lastSyncError(this@ScannerService)
                 handler.post {
                     // Kalau upload ke server gagal, bilang terus terang — jangan biarkan
@@ -3786,7 +3791,12 @@ class ScannerService : Service() {
     /** Cocokkan foto ke database lokal (hamming distance), tampilkan hasil terbaik. */
     private fun showMotifMatchResult(bmp: android.graphics.Bitmap) {
         scope.launch(Dispatchers.IO) {
-            val matches = MotifStore.findMatches(this@ScannerService, bmp, topN = 3)
+            val matches = try {
+                MotifStore.findMatches(this@ScannerService, bmp, topN = 3)
+            } catch (e: Exception) {
+                handler.post { showThemedInfo(title = "Scan Gagal", message = "${e.message}", icon = IconView.Icon.BOLT) }
+                return@launch
+            }
             handler.post {
                 if (matches.isEmpty()) {
                     showThemedInfo(
@@ -3870,7 +3880,9 @@ class ScannerService : Service() {
             })
 
             // ── Kandidat lain (kalau ada) ─────────────────────────────────
-            if (matches.size > 1) {
+            // Kandidat di bawah 60% tidak relevan, jangan ditampilkan.
+            val others = matches.drop(1).filter { MotifStore.similarityPercent(it.second) >= 60 }
+            if (others.isNotEmpty()) {
                 col.addView(View(this).apply {
                     layoutParams = LinearLayout.LayoutParams(-1, dp(1)).also { it.topMargin = dp(12); it.bottomMargin = dp(8) }
                     background = Ui.rect(Ui.alpha(pal.text, 18), 0f)
@@ -3881,7 +3893,7 @@ class ScannerService : Service() {
                     typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
                     layoutParams = LinearLayout.LayoutParams(-1, -2).also { it.bottomMargin = dp(4) }
                 })
-                matches.drop(1).forEach { (m, dist) ->
+                others.forEach { (m, dist) ->
                     col.addView(TextView(this).apply {
                         text = "•  ${m.name}  (${MotifStore.similarityPercent(dist)}%)"
                         textSize = 11.5f
@@ -3893,9 +3905,13 @@ class ScannerService : Service() {
             col
         }
 
+        // Kalau dua kandidat teratas hampir seri, jangan klaim ditemukan.
+        val sure = bestPct >= 90 &&
+            (matches.size < 2 || bestPct - MotifStore.similarityPercent(matches[1].second) >= 4)
+
         themedDialogWindow(
-            title = if (bestPct >= 80) "✅ Motif Ditemukan" else "⚠ Kurang Yakin",
-            icon = if (bestPct >= 80) IconView.Icon.CHECK else IconView.Icon.SPARKLE,
+            title = if (sure) "✅ Motif Ditemukan" else "⚠ Kurang Yakin",
+            icon = if (sure) IconView.Icon.CHECK else IconView.Icon.SPARKLE,
             widthDp = 300,
             body = body,
             actions = listOf(DialogAction("OK", style = 1))
@@ -3916,6 +3932,8 @@ class ScannerService : Service() {
         }
         val sdf = java.text.SimpleDateFormat("dd MMM yyyy", Locale("id", "ID"))
         val thumbPx = dp(52)
+        // Diisi saat dialog dibuat, supaya dialog lama bisa ditutup setelah menghapus.
+        var closeDialog: (((() -> Unit)?) -> Unit)? = null
 
         val list = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -3993,8 +4011,12 @@ class ScannerService : Service() {
                     scope.launch(Dispatchers.IO) {
                         MotifStore.deleteMotif(this@ScannerService, entry.id)
                         handler.post {
+                            val err = MotifStore.lastSyncError(this@ScannerService)
                             android.widget.Toast.makeText(this@ScannerService, "Dihapus", android.widget.Toast.LENGTH_SHORT).show()
-                            showMotifDatabaseDialog() // refresh daftar
+                            closeDialog?.invoke {
+                                showMotifDatabaseDialog() // refresh daftar
+                                if (err != null) showThemedInfo(title = "⚠ Server", message = err, icon = IconView.Icon.BOLT)
+                            }
                         }
                     }
                 }
@@ -4021,7 +4043,7 @@ class ScannerService : Service() {
             icon = IconView.Icon.LAYERS,
             message = "Tap salah satu untuk hapus.",
             widthDp = 320,
-            body = { _ -> scroll },
+            body = { dismiss -> closeDialog = dismiss; scroll },
             actions = listOf(DialogAction("Tutup", style = 0))
         )
     }
