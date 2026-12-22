@@ -56,7 +56,17 @@ object MotifStore {
     // crop sekaligus (lihat FOCUS_FRACTIONS), dan saat membandingkan 2 motif, dicoba
     // SEMUA kombinasi skala query vs skala database lalu diambil yang PALING MIRIP
     // (lihat combinedDistance) — jadi beda jarak/zoom foto tidak lagi menjatuhkan skor.
-    private const val ALGO_VERSION = 6
+    // v7: BUG FIX kedua soal akurasi — khusus motif bertekstur garis berulang (mis.
+    // serat/urat kayu): v6 cuma menanggulangi beda JARAK/ZOOM foto, tapi kalau foto
+    // kedua diambil dengan posisi kamera sedikit GESER ke kiri/kanan/atas/bawah dari
+    // foto pertama (sama umumnya kayak beda jarak), garis-garis yang berulang itu
+    // "ketukar posisi" di grid 12x12 walau motifnya identik — sebab dHash membaca
+    // pola terang-gelap per sel grid, dan geseran sedikit saja sudah memindahkan sel
+    // mana yang kebagian garis gelap/terang. Sekarang selain beberapa SKALA (lihat
+    // FOCUS_FRACTIONS), dicoba juga beberapa GESERAN crop (lihat SHIFT_FRACTIONS) —
+    // gabungan keduanya ada di SIGNATURE_VARIANTS, dan combinedDistance tetap mengambil
+    // kombinasi PALING MIRIP dari semuanya.
+    private const val ALGO_VERSION = 7
     private const val KEY_ALGO_VERSION = "hash_algo_version"
     // dHash gabungan: gradien horizontal + vertikal dari grid 12x12 (132 bit + 132 bit).
     // Grid lebih rapat dari sebelumnya (9x9) supaya detail tekstur halus (mis. serat
@@ -75,6 +85,18 @@ object MotifStore {
     // atau agak dekat dari foto pembanding tetap bisa ketemu skala yang "pas" saat
     // dicocokkan (lihat multiScaleSignature + combinedDistance).
     private val FOCUS_FRACTIONS = floatArrayOf(0.45f, 0.55f, 0.65f, 0.75f, 0.85f, 0.95f)
+    // v7: geseran crop (fraksi dari sisa ruang/margin di luar area fokus), dicoba di
+    // SATU skala tengah (0.65) supaya jumlah kombinasi tidak meledak — cukup buat
+    // menangkap kasus foto yang posisinya geser dikit, tanpa bikin hitungan jadi berat.
+    private val SHIFT_FRACTIONS = floatArrayOf(-0.6f, -0.3f, 0.3f, 0.6f)
+    private const val SHIFT_SCALE = 0.65f
+    // Semua (fraksi-skala, geser-x, geser-y) yang dicoba saat menghitung hash satu foto:
+    // 6 skala tanpa geser + geser kiri/kanan + geser atas/bawah di skala tengah = 14 varian.
+    private val SIGNATURE_VARIANTS: List<Triple<Float, Float, Float>> = buildList {
+        FOCUS_FRACTIONS.forEach { f -> add(Triple(f, 0f, 0f)) }
+        SHIFT_FRACTIONS.forEach { dx -> add(Triple(SHIFT_SCALE, dx, 0f)) }
+        SHIFT_FRACTIONS.forEach { dy -> add(Triple(SHIFT_SCALE, 0f, dy)) }
+    }
     private const val SCALE_SEP = "|"
 
     // ── Konfigurasi server Supabase (project milik pemilik app) ──────────
@@ -415,8 +437,8 @@ object MotifStore {
      * Ini yang dibandingkan combinedDistance() dengan cara coba semua kombinasi skala.
      */
     private fun multiScaleSignature(bitmap: Bitmap): Pair<String, String> {
-        val hashes = FOCUS_FRACTIONS.map { dHash(bitmap, it) }
-        val sigs = FOCUS_FRACTIONS.map { colorSignature(bitmap, it) }
+        val hashes = SIGNATURE_VARIANTS.map { (f, dx, dy) -> dHash(bitmap, f, dx, dy) }
+        val sigs = SIGNATURE_VARIANTS.map { (f, dx, dy) -> colorSignature(bitmap, f, dx, dy) }
         return hashes.joinToString(SCALE_SEP) to sigs.joinToString(SCALE_SEP)
     }
 
@@ -428,14 +450,19 @@ object MotifStore {
      * parameter (bukan konstanta tetap) supaya bisa dicoba di beberapa skala — lihat
      * FOCUS_FRACTIONS & multiScaleSignature().
      */
-    private fun centerCropSquare(bitmap: Bitmap, fraction: Float): Bitmap {
+    private fun centerCropSquare(bitmap: Bitmap, fraction: Float, dxFraction: Float = 0f, dyFraction: Float = 0f): Bitmap {
         val size = minOf(bitmap.width, bitmap.height)
         if (size <= 0) return bitmap
         val x0 = (bitmap.width - size) / 2
         val y0 = (bitmap.height - size) / 2
         val focusSize = (size * fraction).toInt().coerceAtLeast(1)
-        val fx = x0 + (size - focusSize) / 2
-        val fy = y0 + (size - focusSize) / 2
+        val margin = size - focusSize
+        // dxFraction/dyFraction = seberapa jauh digeser dari posisi TENGAH, sebagai
+        // fraksi dari sisa ruang (margin) di luar area fokus — 0 = tengah (default lama),
+        // ±1 = mentok ke salah satu sisi. Dipakai buat coba beberapa posisi crop (lihat
+        // SHIFT_FRACTIONS) supaya foto yang framingnya geser dikit tetap bisa ketemu.
+        val fx = (x0 + margin / 2f + dxFraction * (margin / 2f)).toInt().coerceIn(x0, x0 + margin)
+        val fy = (y0 + margin / 2f + dyFraction * (margin / 2f)).toInt().coerceIn(y0, y0 + margin)
         return try { Bitmap.createBitmap(bitmap, fx, fy, focusSize, focusSize) } catch (_: Exception) { bitmap }
     }
 
@@ -548,9 +575,9 @@ object MotifStore {
     // ── Sinyal 1: dHash (difference hash) — tekstur/pola terang-gelap ──
     // Gradien HORIZONTAL + VERTIKAL digabung (bukan cuma horizontal) supaya pola yang
     // bedanya di arah vertikal (garis/baris motif) juga ikut kebaca, bukan cuma beda kolom.
-    private fun dHash(bitmap: Bitmap, fraction: Float): String {
+    private fun dHash(bitmap: Bitmap, fraction: Float, dxFraction: Float = 0f, dyFraction: Float = 0f): String {
         val n = HASH_GRID
-        val square = autoContrastAndLiftShadows(centerCropSquare(bitmap, fraction))
+        val square = autoContrastAndLiftShadows(centerCropSquare(bitmap, fraction, dxFraction, dyFraction))
         val resized = whiteBalanceCorrect(Bitmap.createScaledBitmap(square, n, n, true))
         val gray = Array(n) { IntArray(n) }
         for (y in 0 until n) for (x in 0 until n) {
@@ -584,9 +611,9 @@ object MotifStore {
     }
 
     // ── Sinyal 2: histogram warna (hue, dibobot saturasi) — tahan beda kecerahan/sudut ──
-    private fun colorSignature(bitmap: Bitmap, fraction: Float): String {
+    private fun colorSignature(bitmap: Bitmap, fraction: Float, dxFraction: Float = 0f, dyFraction: Float = 0f): String {
         val w = 32; val h = 32
-        val square = autoContrastAndLiftShadows(centerCropSquare(bitmap, fraction))
+        val square = autoContrastAndLiftShadows(centerCropSquare(bitmap, fraction, dxFraction, dyFraction))
         val resized = whiteBalanceCorrect(Bitmap.createScaledBitmap(square, w, h, true))
         val buckets = FloatArray(HUE_BUCKETS)
         var total = 0f
