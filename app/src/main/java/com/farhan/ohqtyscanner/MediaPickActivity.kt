@@ -1,0 +1,107 @@
+package com.farhan.ohqtyscanner
+
+import android.Manifest
+import android.app.Activity
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Bundle
+import android.provider.MediaStore
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import java.io.File
+
+/**
+ * Activity transparan untuk mengambil foto dari Kamera atau memilih dari Galeri,
+ * lalu meneruskan hasilnya (URI gambar) ke ScannerService — dipakai oleh fitur
+ * "Scan Motif" di menu utama (tanpa harus membuka aplikasi utama).
+ */
+class MediaPickActivity : Activity() {
+    private val reqCameraPermission = 4301
+    private val reqCamera = 4302
+    private val reqGallery = 4303
+
+    private var cameraUri: Uri? = null
+    private var purpose: String = "motif"
+    private var mode: String = "gallery"
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        if (savedInstanceState != null) { finish(); return }
+        purpose = intent.getStringExtra("purpose") ?: "motif"
+        mode = intent.getStringExtra("mode") ?: "gallery"
+        when (mode) {
+            "camera" -> ensureCameraPermissionThenLaunch()
+            "gallery" -> launchGallery()
+            else -> finish()
+        }
+    }
+
+    private fun ensureCameraPermissionThenLaunch() {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
+            == PackageManager.PERMISSION_GRANTED
+        ) {
+            launchCamera()
+        } else {
+            requestPermissions(arrayOf(Manifest.permission.CAMERA), reqCameraPermission)
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int, permissions: Array<out String>, grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == reqCameraPermission) {
+            if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                launchCamera()
+            } else {
+                finish()
+            }
+        }
+    }
+
+    private fun launchCamera() {
+        try {
+            val dir = File(cacheDir, "motif_photos").apply { mkdirs() }
+            val file = File(dir, "motif_${System.currentTimeMillis()}.jpg")
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+            cameraUri = uri
+            val camIntent = Intent(MediaStore.ACTION_IMAGE_CAPTURE).apply {
+                putExtra(MediaStore.EXTRA_OUTPUT, uri)
+                addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+            }
+            startActivityForResult(camIntent, reqCamera)
+        } catch (_: Exception) { finish() }
+    }
+
+    private fun launchGallery() {
+        try {
+            val pickIntent = Intent(Intent.ACTION_PICK, MediaStore.Images.Media.EXTERNAL_CONTENT_URI)
+            startActivityForResult(pickIntent, reqGallery)
+        } catch (_: Exception) {
+            try {
+                val getIntent = Intent(Intent.ACTION_GET_CONTENT).apply { type = "image/*" }
+                startActivityForResult(getIntent, reqGallery)
+            } catch (_: Exception) { finish() }
+        }
+    }
+
+    @Deprecated("Compatibility callback")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        val resultUri: Uri? = when (requestCode) {
+            reqCamera -> if (resultCode == RESULT_OK) cameraUri else null
+            reqGallery -> if (resultCode == RESULT_OK) data?.data else null
+            else -> null
+        }
+        if (resultUri != null) {
+            startForegroundService(Intent(this, ScannerService::class.java).apply {
+                action = ScannerService.ACTION_MEDIA_PICKED
+                putExtra("mediaUri", resultUri.toString())
+                putExtra("purpose", purpose)
+            })
+        }
+        finish()
+        overridePendingTransition(0, 0)
+    }
+}

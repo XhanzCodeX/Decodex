@@ -1,0 +1,5426 @@
+package com.farhan.ohqtyscanner
+
+import android.app.*
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.PixelFormat
+import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.GradientDrawable
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.ImageReader
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.animation.ValueAnimator
+import androidx.core.view.doOnNextLayout
+import android.content.res.ColorStateList
+import android.graphics.drawable.RippleDrawable
+import android.view.Gravity
+import android.view.HapticFeedbackConstants
+import android.view.View
+import android.view.animation.AccelerateDecelerateInterpolator
+import android.view.animation.DecelerateInterpolator
+import android.view.animation.OvershootInterpolator
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.view.ViewGroup
+import android.view.MotionEvent
+import android.content.pm.ServiceInfo
+import android.view.WindowManager
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.SeekBar
+import android.text.InputType
+import android.view.ContextThemeWrapper
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import kotlinx.coroutines.*
+import kotlinx.coroutines.tasks.await
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+import okhttp3.*
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import android.widget.ScrollView
+import android.text.method.ScrollingMovementMethod
+import android.media.AudioAttributes
+import android.media.SoundPool
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import android.speech.tts.TextToSpeech
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.speech.RecognitionListener
+
+class ScannerService : Service() {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private val busy = AtomicBoolean(false)
+    @Volatile private var stopScanRequested = false
+    private var voiceErrors = 0
+    private data class ScannedRecord(val item: String, val qty: Double, val loc: String = "")
+    // Key = auto-increment index (urutan baris ditemukan), value = record.
+    // Tidak ada dedup antar-baris — setiap blok Ownr = 1 baris nyata.
+    private val records = linkedMapOf<String, ScannedRecord>()
+    private var recordCounter = 0
+    // Dedup dilakukan di level HALAMAN: fingerprint teks per halaman.
+    // Kalau halaman sudah pernah dibaca (fingerprint sama), seluruh halaman di-skip.
+    private val pageFingerprints = mutableSetOf<String>()
+    private val prefs by lazy { getSharedPreferences("scanner_ai_settings", MODE_PRIVATE) }
+    private var menuTitle: String = "SCANER AI"
+    private var bubbleOpacity: Int = 100
+    private var menuStyle: Int = 0
+    private val handler = Handler(Looper.getMainLooper())
+    private var projection: MediaProjection? = null
+    private var projectionCallback: MediaProjection.Callback? = null
+    private var reader: ImageReader? = null
+    private var lastScreenshot: Bitmap? = null
+    private var display: VirtualDisplay? = null
+    private var bubble: BubbleView? = null
+    private var bubbleParams: WindowManager.LayoutParams? = null
+    private val menuAnimItems = mutableListOf<View>()
+    private var panel: FloatingPanel? = null
+    private var panelParams: WindowManager.LayoutParams? = null
+    private var menuContent: LinearLayout? = null
+    private var menuPager: SnapHorizontalScroll? = null
+    private var menuOpen = false
+    private var menuX = -1
+    private var menuY = -1
+    private var menuScale = 1f
+    private var status: TextView? = null
+    private lateinit var wm: WindowManager
+    private var pages = 0
+    private var lastPage = ""
+    private val maxPages = 120
+    private var tts: TextToSpeech? = null
+    private var soundPool: SoundPool? = null
+    private var speechRecognizer: SpeechRecognizer? = null
+    private var ttsReady = false
+    private var soundEnabled: Boolean = true
+    private var hapticEnabled: Boolean = true
+    private var voiceEnabled: Boolean = false
+    private var screenReaderEnabled: Boolean = false
+    private val neon = Color.rgb(0, 232, 122)
+    private val dark = Color.rgb(5, 12, 8)
+    private val overlayFlags =
+        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+            WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
+
+    companion object {
+        /** True selama screen capture benar-benar berjalan (dipakai MainActivity untuk status izin). */
+        @Volatile var captureActive = false
+        /** Aksi notifikasi untuk menyembunyikan / menampilkan logo floating. */
+        const val ACTION_TOGGLE_BUBBLE = "com.farhan.ohqtyscanner.TOGGLE_BUBBLE"
+        const val ACTION_MEDIA_PICKED = "com.farhan.ohqtyscanner.MEDIA_PICKED"
+    }
+
+    private var bubbleHidden = false
+
+    override fun onCreate() {
+        super.onCreate()
+        menuTitle = prefs.getString("menu_title", "SCANER AI") ?: "SCANER AI"
+        bubbleOpacity = prefs.getInt("bubble_opacity", 100).coerceIn(20, 100)
+        menuStyle = prefs.getInt("menu_style", 0).coerceIn(0, 3)
+        menuX = prefs.getInt("menu_x", -1)
+        menuY = prefs.getInt("menu_y", -1)
+        menuScale = prefs.getFloat("menu_scale", 1f).coerceIn(FloatingPanel.MIN_SCALE, FloatingPanel.MAX_SCALE)
+        soundEnabled = prefs.getBoolean("sound_enabled", true)
+        hapticEnabled = prefs.getBoolean("haptic_enabled", true)
+        HapticGate.enabled = hapticEnabled
+        voiceEnabled = prefs.getBoolean("voice_enabled", false)
+        screenReaderEnabled = prefs.getBoolean("screen_reader_enabled", false)
+        // Bila service sebelumnya mati saat musik dibisukan untuk voice, pulihkan.
+        if (prefs.getBoolean("beep_muted", false)) {
+            try { (getSystemService(AUDIO_SERVICE) as android.media.AudioManager)
+                .adjustStreamVolume(android.media.AudioManager.STREAM_MUSIC, android.media.AudioManager.ADJUST_UNMUTE, 0) } catch (_: Exception) {}
+            prefs.edit().putBoolean("beep_muted", false).apply()
+        }
+        initTts()
+        initSoundPool()
+        // Impor database motif bawaan (assets/motifs/) sekali per instalasi — supaya
+        // tiap HP yang install APK ini otomatis punya motif yang sama, tanpa AI/internet.
+        scope.launch(Dispatchers.IO) {
+            MotifStore.seedFromAssetsIfNeeded(this@ScannerService)
+            MotifStore.migrateHashesIfNeeded(this@ScannerService) // hitung ulang hash kalau algoritma baru saja ditingkatkan
+            MotifStore.syncFromServer(this@ScannerService) // tarik motif terbaru dari server (aman kalau offline)
+        }
+        if (voiceEnabled) handler.postDelayed({ startVoiceCommand() }, 2000)
+    }
+    private fun initTts() {
+        tts = TextToSpeech(this) { status ->
+            if (status == TextToSpeech.SUCCESS) {
+                tts?.language = java.util.Locale("id", "ID")
+                try {
+                    tts?.setAudioAttributes(AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+                } catch (_: Exception) {}
+                tts?.setOnUtteranceProgressListener(object : android.speech.tts.UtteranceProgressListener() {
+                    override fun onStart(id: String?) {}
+                    // Setelah selesai bicara, tunggu sebentar (gema) baru mic dibuka lagi.
+                    override fun onDone(id: String?) {
+                        ttsSpeakingUntil = android.os.SystemClock.uptimeMillis() + 900
+                        handler.post { scheduleVoice(1000) }
+                    }
+                    @Deprecated("Deprecated in Java")
+                    override fun onError(id: String?) {
+                        ttsSpeakingUntil = 0
+                        handler.post { scheduleVoice(500) }
+                    }
+                })
+                ttsReady = true
+            }
+        }
+    }
+    private fun initSoundPool() {
+        val attrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .build()
+        soundPool = SoundPool.Builder().setMaxStreams(3).setAudioAttributes(attrs).build()
+    }
+    /** Selama waktu ini mic tidak boleh mendengar (suara TTS sendiri bisa terbaca sebagai perintah). */
+    @Volatile private var ttsSpeakingUntil = 0L
+
+    private fun speakResult(text: String) {
+        if (!screenReaderEnabled) return   // toggle SCREEN READER harus benar-benar mematikan suara
+        ttsSpeakingUntil = android.os.SystemClock.uptimeMillis() + 12000   // pengaman bila callback tak datang
+        try { speechRecognizer?.cancel() } catch (_: Exception) {}
+        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "scan_result")
+    }
+    private fun hapticPattern(pattern: LongArray) {
+        if (!hapticEnabled) return
+        try {
+            if (Build.VERSION.SDK_INT >= 31) {
+                val vm = getSystemService(VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+                vm?.defaultVibrator?.vibrate(VibrationEffect.createWaveform(pattern, -1))
+            } else {
+                val v = getSystemService(VIBRATOR_SERVICE) as? Vibrator
+                if (Build.VERSION.SDK_INT >= 26) {
+                    v?.vibrate(VibrationEffect.createWaveform(pattern, -1))
+                } else {
+                    v?.vibrate(pattern, -1)
+                }
+            }
+        } catch (_: Exception) {}
+    }
+    private fun hapticSuccess() { hapticPattern(longArrayOf(0, 50, 50, 100)); playBeep(true) }
+    private fun hapticFail() { hapticPattern(longArrayOf(0, 200)); playBeep(false) }
+
+    // ── Voice command: sekali ucap langsung jalan ─────────────────────
+    private var lastVoiceCmdAt = 0L
+    private val voiceRestart = Runnable { startVoiceCommand() }
+
+    private fun scheduleVoice(delayMs: Long) {
+        handler.removeCallbacks(voiceRestart)
+        handler.postDelayed(voiceRestart, delayMs)
+    }
+
+    // Bunyi "ting" mic tiap siklus dengar dibisukan lewat STREAM_MUSIC, hanya bila tidak ada musik/video.
+    private val audioMgr by lazy { getSystemService(AUDIO_SERVICE) as android.media.AudioManager }
+    private var beepMuted = false
+    private fun muteVoiceBeep() {
+        try {
+            if (audioMgr.isMusicActive) { unmuteVoiceBeep(); return }
+            if (beepMuted) return
+            audioMgr.adjustStreamVolume(android.media.AudioManager.STREAM_MUSIC, android.media.AudioManager.ADJUST_MUTE, 0)
+            beepMuted = true
+            prefs.edit().putBoolean("beep_muted", true).apply()
+        } catch (_: Exception) {}
+    }
+    private fun unmuteVoiceBeep() {
+        if (!beepMuted) return
+        try { audioMgr.adjustStreamVolume(android.media.AudioManager.STREAM_MUSIC, android.media.AudioManager.ADJUST_UNMUTE, 0) } catch (_: Exception) {}
+        beepMuted = false
+        prefs.edit().putBoolean("beep_muted", false).apply()
+    }
+
+    private fun stopVoiceCommand() {
+        unmuteVoiceBeep()
+        handler.removeCallbacks(voiceRestart)
+        try { speechRecognizer?.destroy() } catch (_: Exception) {}
+        speechRecognizer = null
+    }
+
+    /** Cek semua kandidat hasil pengenalan. true = ada perintah yang dijalankan. */
+    private fun handleVoiceCandidates(list: List<String>?): Boolean {
+        if (android.os.SystemClock.uptimeMillis() < ttsSpeakingUntil) return false
+        // Perintah itu pendek ("mulai", "stop scan"). Kalimat panjang = percakapan/suara lain,
+        // misalnya "scan selesai, total ..." dari pembacaan hasil → abaikan.
+        val all = list?.map { it.lowercase().trim() }
+            ?.filter { it.isNotEmpty() && it.split(Regex("\\s+")).size <= 3 }
+            .orEmpty()
+        if (all.isEmpty()) return false
+        fun has(vararg w: String) = all.any { t -> w.any { t.contains(it) } }
+        val now = android.os.SystemClock.uptimeMillis()
+        if (now - lastVoiceCmdAt < 1500) return false   // cegah perintah ganda dari partial + final
+        // "berhenti/stop" dicek duluan: "stop scan" tidak boleh memulai scan.
+        val matched = when {
+            has("berhenti", "stop") -> {
+                handler.post { if (busy.get()) { stopScanRequested = true; update("MENGHENTIKAN SCAN…") } }
+                true
+            }
+            has("reset") -> {
+                handler.post {
+                    if (busy.get()) { update("SCAN MASIH BERJALAN • reset ditolak"); return@post }
+                    records.clear(); recordCounter = 0; pageFingerprints.clear()
+                    pages = 0; lastPage = ""
+                    update("RESET • data dikosongkan")
+                    speakResult("Data direset")
+                }
+                true
+            }
+            has("mulai", "scan") -> {
+                handler.post { speakResult("Scan dimulai"); autoScan() }
+                true
+            }
+            else -> false
+        }
+        if (matched) lastVoiceCmdAt = now
+        return matched
+    }
+
+    private fun startVoiceCommand() {
+        if (!voiceEnabled) return
+        if (android.os.SystemClock.uptimeMillis() < ttsSpeakingUntil) { scheduleVoice(600); return }
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) return
+        muteVoiceBeep()
+        if (speechRecognizer == null) {
+            speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this)
+            speechRecognizer?.setRecognitionListener(object : RecognitionListener {
+                // Partial result: perintah langsung jalan begitu kata kunci terdengar,
+                // tanpa menunggu kamu selesai bicara + jeda hening.
+                override fun onPartialResults(b: android.os.Bundle?) {
+                    val l = b?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    if (handleVoiceCandidates(l)) {
+                        voiceErrors = 0
+                        try { speechRecognizer?.cancel() } catch (_: Exception) {}
+                        scheduleVoice(250)
+                    }
+                }
+                override fun onResults(results: android.os.Bundle?) {
+                    voiceErrors = 0
+                    handleVoiceCandidates(results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION))
+                    scheduleVoice(100)
+                }
+                override fun onError(error: Int) {
+                    when (error) {
+                        // Izin mikrofon tidak ada → berhenti total, jangan loop.
+                        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
+                            voiceEnabled = false
+                            unmuteVoiceBeep()
+                            update("VOICE COMMAND mati • izinkan mikrofon di aplikasi lalu aktifkan lagi")
+                        }
+                        // Hening / tidak ada yang cocok itu normal: dengarkan lagi SEKARANG.
+                        SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> scheduleVoice(100)
+                        SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> {
+                            try { speechRecognizer?.cancel() } catch (_: Exception) {}
+                            scheduleVoice(800)
+                        }
+                        // Error sungguhan: buat ulang pengenal, jeda bertambah pelan-pelan.
+                        else -> {
+                            voiceErrors++
+                            try { speechRecognizer?.destroy() } catch (_: Exception) {}
+                            speechRecognizer = null
+                            scheduleVoice((1000L * voiceErrors).coerceAtMost(8000L))
+                        }
+                    }
+                }
+                override fun onReadyForSpeech(p: android.os.Bundle?) {}
+                override fun onBeginningOfSpeech() {}
+                override fun onRmsChanged(v: Float) {}
+                override fun onBufferReceived(b: ByteArray?) {}
+                override fun onEndOfSpeech() {}
+                override fun onEvent(t: Int, b: android.os.Bundle?) {}
+            })
+        }
+        val intent = android.content.Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "id-ID")
+            putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 800L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 600L)
+        }
+        try { speechRecognizer?.startListening(intent) } catch (_: Exception) {
+            stopVoiceCommand(); scheduleVoice(2000)
+        }
+    }
+
+    override fun onBind(intent: Intent?) = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // Tombol di notifikasi: sembunyikan / tampilkan logo tanpa menyentuh capture.
+        if (intent?.action == ACTION_TOGGLE_BUBBLE) {
+            if (bubble != null) setBubbleHidden(!bubbleHidden) else stopSelf()
+            return START_NOT_STICKY
+        }
+        if (intent?.action == ACTION_MEDIA_PICKED) {
+            val uriStr = intent.getStringExtra("mediaUri")
+            val purpose = intent.getStringExtra("purpose") ?: "motif"
+            if (uriStr != null) handleMediaPicked(Uri.parse(uriStr), purpose)
+            return START_NOT_STICKY
+        }
+        if (!android.provider.Settings.canDrawOverlays(this)) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        val code = intent?.getIntExtra("resultCode", Activity.RESULT_CANCELED)
+            ?: Activity.RESULT_CANCELED
+        val data: Intent? = if (Build.VERSION.SDK_INT >= 33) {
+            intent?.getParcelableExtra("projectionData", Intent::class.java)
+        } else {
+            @Suppress("DEPRECATION") intent?.getParcelableExtra("projectionData")
+        }
+
+        // Jangan memulai foreground service bertipe mediaProjection tanpa
+        // persetujuan Screen Capture yang baru diberikan pengguna.
+        if (code != Activity.RESULT_OK || data == null) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        createNotification()
+        // Floating controls ditampilkan HANYA setelah startCapture() berhasil,
+        // agar bubble tidak muncul sebelum izin Screen Capture benar-benar aktif.
+        // Token baru dari izin ulang: bersihkan sisa capture lama (jika ada) lalu mulai lagi.
+        if (projection != null) teardownCapture()
+        startCapture(code, data)
+        return START_NOT_STICKY
+    }
+
+    private fun buildNotification(): Notification {
+        val channelId = "ohqty_scanner"
+        if (Build.VERSION.SDK_INT >= 26) {
+            val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+            nm.createNotificationChannel(NotificationChannel(channelId, "OHQty Scanner", NotificationManager.IMPORTANCE_LOW))
+        }
+        val toggle = android.app.PendingIntent.getService(
+            this, 1,
+            Intent(this, ScannerService::class.java).setAction(ACTION_TOGGLE_BUBBLE),
+            android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
+        )
+        val action = Notification.Action.Builder(
+            android.graphics.drawable.Icon.createWithResource(this, android.R.drawable.ic_menu_view),
+            if (bubbleHidden) "TAMPILKAN LOGO" else "SEMBUNYIKAN LOGO", toggle
+        ).build()
+        val text = if (bubbleHidden) "Logo disembunyikan • ketuk layar 2x atau tekan TAMPILKAN LOGO"
+                   else "Tekan logo Q untuk memilih Auto Scan atau Manual Scan"
+        return Notification.Builder(this, channelId).setContentTitle("OHQty Scanner aktif")
+            .setContentText(text)
+            .setSmallIcon(android.R.drawable.ic_menu_search)
+            .addAction(action)
+            .build()
+    }
+
+    private fun createNotification() {
+        val notification = buildNotification()
+        if (Build.VERSION.SDK_INT >= 29) {
+            // Voice command butuh tipe microphone agar mic tetap jalan saat app di background (Android 14+).
+            // Hanya ditambahkan bila izin RECORD_AUDIO sudah diberikan (kalau tidak → SecurityException).
+            var fgType = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            if (Build.VERSION.SDK_INT >= 30 &&
+                checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED)
+                fgType = fgType or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            startForeground(77, notification, fgType)
+        } else {
+            startForeground(77, notification)
+        }
+    }
+
+    // ── Ketuk layar 2x untuk memunculkan logo lagi ────────────────────
+    private var tapWatcher: View? = null
+    private var lastOutsideTap = 0L
+
+    /**
+     * Jendela 1x1 yang tidak menghalangi sentuhan. FLAG_WATCH_OUTSIDE_TOUCH membuat
+     * kita menerima ACTION_OUTSIDE untuk setiap sentuhan di aplikasi lain (tanpa koordinat).
+     */
+    private fun enableTapWatcher() {
+        if (tapWatcher != null) return
+        val type = if (Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                   else WindowManager.LayoutParams.TYPE_PHONE
+        val lp = WindowManager.LayoutParams(
+            1, 1, type,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH,
+            PixelFormat.TRANSLUCENT
+        ).apply { gravity = Gravity.TOP or Gravity.START }
+        val v = View(this)
+        v.setOnTouchListener { _, e ->
+            if (e.actionMasked == MotionEvent.ACTION_OUTSIDE) {
+                val now = android.os.SystemClock.uptimeMillis()
+                if (now - lastOutsideTap in 1..400) {
+                    lastOutsideTap = 0L
+                    setBubbleHidden(false)
+                } else lastOutsideTap = now
+            }
+            false
+        }
+        try { wm.addView(v, lp); tapWatcher = v } catch (_: Exception) {}
+    }
+
+    private fun disableTapWatcher() {
+        tapWatcher?.let { try { wm.removeView(it) } catch (_: Exception) {} }
+        tapWatcher = null
+        lastOutsideTap = 0L
+    }
+
+    /** Sembunyikan / tampilkan logo floating (capture tetap berjalan). */
+    private fun setBubbleHidden(hidden: Boolean) {
+        bubbleHidden = hidden
+        handler.post {
+            if (hidden) { hideMenu(); menuOpen = false }
+            bubble?.visibility = if (hidden) View.GONE else View.VISIBLE
+            panel?.let { if (hidden) it.visibility = View.GONE }
+            if (hidden) {
+                enableTapWatcher()
+                android.widget.Toast.makeText(this, "Logo disembunyikan • ketuk layar 2x untuk memunculkan", android.widget.Toast.LENGTH_LONG).show()
+            } else disableTapWatcher()
+            try {
+                (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).notify(77, buildNotification())
+            } catch (_: Exception) {}
+        }
+    }
+
+    private fun startCapture(code: Int, data: Intent) {
+        try {
+            val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            projection = manager.getMediaProjection(code, data)
+            // Android 14+ mewajibkan callback sebelum VirtualDisplay dibuat.
+            projectionCallback = object : MediaProjection.Callback() {
+                override fun onStop() {
+                    captureActive = false
+                    handler.post {
+                        teardownCapture(stopProjection = false)
+                        // Jangan langsung memunculkan dialog izin: Android juga menghentikan capture saat
+                        // layar dikunci/dimatikan, dan dialog akan menunggu di layar saat HP dinyalakan.
+                        // Izin diminta lagi hanya saat pengguna benar-benar butuh (scan / ketuk status).
+                        update("SCREEN CAPTURE BERHENTI • ketuk baris ini atau tekan scan untuk aktifkan")
+                    }
+                }
+            }
+            projection?.registerCallback(projectionCallback!!, handler)
+            val dm = resources.displayMetrics
+            reader = ImageReader.newInstance(dm.widthPixels, dm.heightPixels, PixelFormat.RGBA_8888, 3)
+            display = projection?.createVirtualDisplay("OHQtyCapture", dm.widthPixels, dm.heightPixels,
+                dm.densityDpi, DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader?.surface, null, handler)
+            captureActive = true
+            update("SCREEN CAPTURE AKTIF • pilih OTOMATIS atau MANUAL")
+            // Tampilkan floating controls SETELAH capture benar-benar aktif,
+            // bukan sebelumnya — mencegah bubble muncul tanpa izin Screen Capture.
+            showFloatingControls()
+        } catch (e: Exception) {
+            captureActive = false
+            update("CAPTURE GAGAL • ${e.message ?: "izinkan screen capture ulang"}")
+        }
+    }
+
+    /** Lepas VirtualDisplay/ImageReader/projection tanpa menyentuh bubble & menu. */
+    private fun teardownCapture(stopProjection: Boolean = true) {
+        captureActive = false
+        try { display?.release() } catch (_: Exception) {}
+        display = null
+        try { reader?.close() } catch (_: Exception) {}
+        reader = null
+        val p = projection
+        val cb = projectionCallback
+        projection = null
+        projectionCallback = null
+        if (p != null) {
+            if (cb != null) try { p.unregisterCallback(cb) } catch (_: Exception) {}
+            if (stopProjection) try { p.stop() } catch (_: Exception) {}
+        }
+    }
+
+    /**
+     * Minta izin Screen Capture lagi langsung dari bubble. Bubble overlay yang
+     * terlihat memberi izin memulai activity dari background.
+     */
+    private fun requestCaptureAgain() {
+        if (captureActive) return
+        try {
+            startActivity(Intent(this, CaptureRequestActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION))
+        } catch (_: Exception) {
+            update("SCREEN CAPTURE BERHENTI • ketuk di sini / buka aplikasi untuk aktifkan")
+        }
+    }
+
+    // ═══ Pilih area scan ═══════════════════════════════════════════════
+    private var regionOverlay: View? = null
+
+    private fun startRegionSelect(onRegion: (android.graphics.Rect) -> Unit, onAll: () -> Unit, onCancel: () -> Unit) {
+        endRegionSelect()
+        val type = if (Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                   else WindowManager.LayoutParams.TYPE_PHONE
+        val lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT, type,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            if (Build.VERSION.SDK_INT >= 28)
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        }
+        val root = android.widget.FrameLayout(this)
+        root.addView(RegionSelectView(this, neon, "Seret untuk pilih bagian yang mau di-scan") { rect ->
+            endRegionSelect()
+            // Beri waktu overlay hilang dulu supaya tidak ikut tertangkap.
+            handler.postDelayed({ onRegion(rect) }, 250)
+        }, android.widget.FrameLayout.LayoutParams(-1, -1))
+
+        fun pill(label: String, action: () -> Unit) = TextView(this).apply {
+            text = label; textSize = 12f; setTextColor(Color.WHITE)
+            typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
+            setPadding(dp(18), dp(11), dp(18), dp(11))
+            background = Ui.rect(Color.argb(210, 5, 12, 8), dp(20).toFloat(), neon, dp(1))
+            setOnClickListener { action() }
+        }
+        val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
+        bar.addView(pill("✕ BATAL") { endRegionSelect(); onCancel() })
+        bar.addView(pill("SCAN SEMUA") {
+            endRegionSelect(); handler.postDelayed({ onAll() }, 250)
+        }, LinearLayout.LayoutParams(-2, -2).also { it.marginStart = dp(12) })
+        root.addView(bar, android.widget.FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
+            .also { it.bottomMargin = dp(96) })
+
+        try { wm.addView(root, lp); regionOverlay = root } catch (_: Exception) { onCancel() }
+    }
+
+    private fun endRegionSelect() {
+        regionOverlay?.let { try { wm.removeView(it) } catch (_: Exception) {} }
+        regionOverlay = null
+    }
+
+    /**
+     * Ambil frame TERBARU dari ImageReader sebagai Bitmap (null jika gagal).
+     *
+     * Jangan buang frame di buffer lebih dulu: layar yang diam tidak menghasilkan frame baru,
+     * jadi frame terbaru di buffer justru satu-satunya yang mencerminkan layar saat ini.
+     * acquireLatestImage() sudah membuang sendiri frame lama yang antre.
+     */
+    /** Screenshot via Accessibility (tanpa dialog Screen Capture). Coba ulang karena ada batas laju sistem. */
+    private suspend fun a11yScreenshot(): Bitmap? {
+        val svc = ScrollAccessibilityService.current ?: return null
+        if (!svc.canScreenshot) return null
+        repeat(3) {
+            val b = svc.takeScreenshotBitmap()
+            if (b != null) return b
+            delay(400)
+        }
+        return null
+    }
+
+    private suspend fun grabFreshBitmap(): Bitmap? {
+        delay(150)   // beri waktu compositor setelah overlay/panel disembunyikan
+        a11yScreenshot()?.let { return it }
+        return try {
+            delay(150)   // beri waktu compositor setelah overlay/panel disembunyikan
+            var frame: android.media.Image? = null
+            for (i in 0 until 6) {
+                frame = try { reader?.acquireLatestImage() } catch (_: Exception) { null }
+                if (frame != null) break
+                delay(150)
+            }
+            if (frame != null) {
+                // Ambil sekali lagi: kalau sudah ada frame yang lebih baru (setelah animasi), pakai itu.
+                delay(150)
+                val newer = try { reader?.acquireLatestImage() } catch (_: Exception) { null }
+                if (newer != null) { frame.close(); frame = newer }
+            }
+            val image = frame
+            if (image != null) {
+                try {
+                    val plane = image.planes[0]
+                    val pixelStride = plane.pixelStride
+                    val rowPadding = plane.rowStride - pixelStride * image.width
+                    val padded = Bitmap.createBitmap(image.width + rowPadding / pixelStride, image.height, Bitmap.Config.ARGB_8888)
+                    plane.buffer.rewind()
+                    padded.copyPixelsFromBuffer(plane.buffer)
+                    Bitmap.createBitmap(padded, 0, 0, image.width, image.height).also { padded.recycle() }
+                } finally { image.close() }
+            } else lastScreenshot?.copy(Bitmap.Config.ARGB_8888, false)
+        } catch (_: Exception) {
+            lastScreenshot?.copy(Bitmap.Config.ARGB_8888, false)
+        }
+    }
+
+    /** Baca teks hanya di dalam [region] (koordinat layar): OCR area terpotong, fallback Accessibility. */
+    private suspend fun scanRegionText(region: android.graphics.Rect): String {
+        var text = ""
+        val bmp = grabFreshBitmap()
+        if (bmp != null) {
+            try {
+                lastScreenshot?.recycle()
+                lastScreenshot = bmp.copy(Bitmap.Config.ARGB_8888, false)
+                val dm = resources.displayMetrics
+                val sxk = bmp.width.toFloat() / dm.widthPixels
+                val syk = bmp.height.toFloat() / dm.heightPixels
+                val r = android.graphics.Rect(
+                    (region.left * sxk).toInt(), (region.top * syk).toInt(),
+                    (region.right * sxk).toInt(), (region.bottom * syk).toInt()
+                )
+                if (r.intersect(0, 0, bmp.width, bmp.height) && r.width() > 8 && r.height() > 8) {
+                    val crop = Bitmap.createBitmap(bmp, r.left, r.top, r.width(), r.height())
+                    val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+                    try { text = recognizer.process(InputImage.fromBitmap(crop, 0)).await().text }
+                    catch (_: Exception) {}
+                    finally { recognizer.close(); crop.recycle() }
+                }
+            } finally { bmp.recycle() }
+        }
+        if (text.isBlank()) text = ScrollAccessibilityService.current?.readTextInBounds(region).orEmpty()
+        return text
+    }
+
+    private fun showFloatingControls() {
+        wm = getSystemService(WINDOW_SERVICE) as WindowManager
+        val type = if (Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                   else WindowManager.LayoutParams.TYPE_PHONE
+        if (bubble != null) return
+
+        // Jendela 76dp: badan bubble 52dp + ruang untuk gelombang pulse.
+        val bp = WindowManager.LayoutParams(
+            dp(76), dp(76), type, overlayFlags, PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            x = dp(2)
+        }
+        bubbleParams = bp
+
+        val newBubble = BubbleView(this, currentPal()).apply {
+            alpha = bubbleOpacity / 100f
+            setOnClickListener { toggleMenu() }
+            // Bisa dipindahkan; saat dilepas menempel ke tepi layar terdekat.
+            setOnTouchListener(object : View.OnTouchListener {
+                private var downX = 0f
+                private var downY = 0f
+                private var startX = 0
+                private var startY = 0
+                private var dragged = false
+                override fun onTouch(v: View, event: MotionEvent): Boolean {
+                    val dm = resources.displayMetrics
+                    when (event.actionMasked) {
+                        MotionEvent.ACTION_DOWN -> {
+                            downX = event.rawX; downY = event.rawY
+                            startX = bp.x; startY = bp.y
+                            dragged = false
+                            v.animate().cancel()
+                            v.animate().scaleX(0.9f).scaleY(0.9f).setDuration(90)
+                                .setInterpolator(DecelerateInterpolator()).start()
+                            return false
+                        }
+                        MotionEvent.ACTION_MOVE -> {
+                            val dx = (event.rawX - downX).toInt()
+                            val dy = (event.rawY - downY).toInt()
+                            if (kotlin.math.abs(dx) > dp(5) || kotlin.math.abs(dy) > dp(5)) dragged = true
+                            if (dragged) {
+                                val maxY = (dm.heightPixels / 2 - bp.height / 2).coerceAtLeast(0)
+                                bp.x = (startX - dx).coerceIn(0, (dm.widthPixels - bp.width).coerceAtLeast(0))
+                                bp.y = (startY + dy).coerceIn(-maxY, maxY)
+                                try { wm.updateViewLayout(v, bp) } catch (_: Exception) {}
+                                return true
+                            }
+                        }
+                        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                            v.animate().scaleX(1f).scaleY(1f).setDuration(260)
+                                .setInterpolator(OvershootInterpolator(2.2f)).start()
+                            if (dragged) { snapBubbleToEdge(v); return true }
+                        }
+                    }
+                    return false
+                }
+            })
+        }
+
+        try {
+            wm.addView(newBubble, bp)
+            bubble = newBubble
+            buildMenu(type)
+        } catch (e: Exception) {
+            try { if (newBubble.isAttachedToWindow) wm.removeView(newBubble) } catch (_: Exception) {}
+            try { panel?.let { if (it.isAttachedToWindow) wm.removeView(it) } } catch (_: Exception) {}
+            bubble = null
+            panel = null
+            update("FLOATING GAGAL • ${e.message ?: "periksa izin tampil di atas aplikasi"}")
+        }
+    }
+
+    /** Geser halus ke tepi kiri/kanan terdekat setelah bubble dilepas. */
+    private fun snapBubbleToEdge(v: View) {
+        val bp = bubbleParams ?: return
+        val dm = resources.displayMetrics
+        val centerFromRight = bp.x + bp.width / 2
+        val toRight = centerFromRight < dm.widthPixels / 2
+        val targetX = if (toRight) dp(2) else (dm.widthPixels - bp.width - dp(2)).coerceAtLeast(0)
+        val sx = bp.x
+        ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 300L
+            interpolator = DecelerateInterpolator(2.2f)
+            addUpdateListener {
+                val t = it.animatedValue as Float
+                bp.x = (sx + (targetX - sx) * t).toInt()
+                try { wm.updateViewLayout(v, bp) } catch (_: Exception) {}
+            }
+            start()
+        }
+    }
+
+    private fun currentPal() = Ui.palette(menuStyle)
+
+    private fun menuBaseWidth() =
+        minOf(dp(300), resources.displayMetrics.widthPixels - dp(24)).coerceAtLeast(dp(220))
+
+    private fun buildMenu(type: Int) {
+        val pal = currentPal()
+        val accent = pal.accent
+        val baseW = menuBaseWidth()
+        val dm = resources.displayMetrics
+        menuAnimItems.clear()
+
+        val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        menuContent = content
+
+        // ── Header (area drag) ────────────────────────────────────────
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(14), dp(10), dp(12))
+            setOnTouchListener(panelDragListener())
+        }
+        val logo = FrameLayout(this).apply {
+            background = Ui.grad(
+                intArrayOf(Ui.alpha(accent, 70), Ui.alpha(pal.accent2, 24)),
+                GradientDrawable.Orientation.TL_BR, dp(12).toFloat(), Ui.alpha(accent, 120), dp(1)
+            )
+        }
+        logo.addView(IconView(this, IconView.Icon.HEX, accent),
+            FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER))
+        header.addView(logo, LinearLayout.LayoutParams(dp(38), dp(38)))
+        val titleCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f).also { it.marginStart = dp(12) }
+        }
+        titleCol.addView(TextView(this).apply {
+            text = menuTitle; textSize = 15f
+            setTextColor(pal.text)
+            typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
+            letterSpacing = .06f
+            setSingleLine(true)
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        })
+        titleCol.addView(TextView(this).apply {
+            text = "ITEM QTY SCANNER"; textSize = 9f
+            setTextColor(Ui.alpha(accent, 175))
+            letterSpacing = .18f
+            setPadding(0, dp(2), 0, 0)
+        })
+        header.addView(titleCol)
+        header.addView(IconView(this, IconView.Icon.GRIP, Ui.alpha(pal.text, 95)),
+            LinearLayout.LayoutParams(dp(22), dp(28)))
+        content.addView(header)
+
+        content.addView(View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(-1, dp(1))
+            background = Ui.grad(
+                intArrayOf(Color.TRANSPARENT, Ui.alpha(accent, 110), Color.TRANSPARENT),
+                GradientDrawable.Orientation.LEFT_RIGHT, 0f
+            )
+        })
+
+        // ── Body ──────────────────────────────────────────────────────
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(12), dp(12), dp(10))
+        }
+
+        val primary = primaryButton("OTOMATIS", "Scan halaman & hitung record", pal) {
+            hideMenu(); autoScan()
+        }
+        body.addView(primary, LinearLayout.LayoutParams(-1, -2))
+
+        fun tileRow(left: View, right: View): LinearLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(8) }
+            addView(left, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(right, LinearLayout.LayoutParams(0, -2, 1f).also { it.marginStart = dp(8) })
+        }
+
+        val row1 = tileRow(
+            menuTile(IconView.Icon.CALC, "MANUAL", "Kalkulator", pal) { hideMenu(); showCalculator() },
+            menuTile(IconView.Icon.SPARKLE, "CHAT AI", "Tanya & ngobrol", pal) { hideMenu(); showChatAI() }
+        )
+        val row2 = tileRow(
+            menuTile(IconView.Icon.BOLT, "SCAN SOAL", "Jawab otomatis", pal) { hideMenu(); showQuizSolver() },
+            menuTile(IconView.Icon.RESET, "RESET", "Kosongkan hasil", pal) {
+                if (busy.get()) update("SCAN MASIH BERJALAN • reset ditolak")
+                else {
+                    records.clear(); recordCounter = 0; pageFingerprints.clear()
+                    pages = 0; lastPage = ""
+                    update("HASIL DIRESET • 0 record • TOTAL 0.0")
+                }
+            }
+        )
+        // ── Halaman 1: Manual / Chat AI / Scan Soal / Reset ─────────────
+        val page1 = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(baseW, LinearLayout.LayoutParams.MATCH_PARENT)
+            addView(row1)
+            addView(row2)
+        }
+
+        // ── Halaman 2: Pengaturan & Riwayat (akses lewat geser ke samping) ──
+        val row3 = tileRow(
+            menuTile(IconView.Icon.SLIDERS, "PENGATURAN", "Tema & ikon", pal) { showSettings() },
+            menuTile(IconView.Icon.ACCESS, "RIWAYAT", "Scan & soal lalu", pal) { hideMenu(); showQuizHistory() }
+        )
+        row3.layoutParams = (row3.layoutParams as LinearLayout.LayoutParams).also { it.topMargin = dp(8) }
+        val page2 = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(baseW, LinearLayout.LayoutParams.WRAP_CONTENT)
+            addView(TextView(this@ScannerService).apply {
+                text = "LAINNYA"; textSize = 10.5f
+                setTextColor(Ui.alpha(pal.text, 125))
+                typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
+                letterSpacing = .14f
+                setPadding(dp(2), 0, 0, dp(4))
+            })
+            addView(row3)
+            // "Scan Motif" ditaruh tepat di bawah Pengaturan — database online (Supabase) + cache lokal.
+            addView(
+                menuTile(IconView.Icon.CAPTURE, "SCAN MOTIF", "Tersinkron online", pal) {
+                    hideMenu(); showMotifPanel()
+                },
+                LinearLayout.LayoutParams(-1, LinearLayout.LayoutParams.WRAP_CONTENT).also { it.topMargin = dp(8) }
+            )
+        }
+
+        val pagesRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            addView(page1)
+            addView(page2)
+        }
+
+        // Titik indikator halaman + teks kecil biar jelas kalau tile-nya bisa digeser.
+        val dot0 = pageDot(this, true, accent, Ui.alpha(pal.text, 60), 7) {}
+        val dot1 = pageDot(this, false, accent, Ui.alpha(pal.text, 60), 7) {}
+        val dotsInner = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            addView(dot0, LinearLayout.LayoutParams(dp(7), dp(7)))
+            addView(dot1, LinearLayout.LayoutParams(dp(7), dp(7)).also { it.marginStart = dp(6) })
+        }
+        val swipeHint = TextView(this).apply {
+            text = "GESER UNTUK PENGATURAN & RIWAYAT"; textSize = 8.5f
+            setTextColor(Ui.alpha(pal.text, 95))
+            letterSpacing = .06f
+            gravity = Gravity.CENTER
+            setPadding(0, dp(5), 0, 0)
+        }
+        val dotsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(8) }
+            addView(dotsInner, LinearLayout.LayoutParams(-2, -2).also {
+                it.gravity = Gravity.CENTER_HORIZONTAL
+            })
+            addView(swipeHint, LinearLayout.LayoutParams(-1, -2))
+        }
+
+        val pager = SnapHorizontalScroll(this).apply {
+            pageCount = 2
+            layoutParams = LinearLayout.LayoutParams(-1, LinearLayout.LayoutParams.WRAP_CONTENT)
+            addView(pagesRow)
+        }
+        val dots = listOf(dot0, dot1)
+        fun markActiveDot(i: Int) {
+            dots.forEachIndexed { idx, d ->
+                d.background = Ui.rect(if (idx == i) accent else Ui.alpha(pal.text, 60), dp(7) / 2f)
+            }
+            swipeHint.text = if (i == 0) "GESER UNTUK PENGATURAN & RIWAYAT" else "GESER UNTUK KEMBALI"
+        }
+        pager.onPageSettled = { markActiveDot(it) }
+        dot0.setOnClickListener { it.haptic(); pager.goToPage(0) }
+        dot1.setOnClickListener { it.haptic(); pager.goToPage(1) }
+        menuPager = pager
+        // Samakan lebar tiap halaman PERSIS dengan lebar viewport asli (bukan tebakan),
+        // supaya tidak ada celah kosong atau halaman kepotong di sisi kanan.
+        pager.doOnNextLayout {
+            val v = pager.width
+            if (v > 0) {
+                (page1.layoutParams as LinearLayout.LayoutParams).width = v
+                (page2.layoutParams as LinearLayout.LayoutParams).width = v
+                pager.requestLayout()
+            }
+        }
+
+        body.addView(pager)
+        body.addView(dotsRow)
+
+        // ── Status pill ───────────────────────────────────────────────
+        val statusRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = Ui.rect(Ui.alpha(accent, 18), dp(12).toFloat(), Ui.alpha(accent, 50), dp(1))
+            layoutParams = LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(10) }
+        }
+        statusRow.addView(PulseDot(this, accent),
+            LinearLayout.LayoutParams(dp(14), dp(14)).also { it.marginEnd = dp(10) })
+        status = TextView(this).apply {
+            text = "SIAP • PILIH MODE SCAN"
+            textSize = 10.5f
+            setTextColor(Ui.alpha(pal.text, 215))
+            typeface = android.graphics.Typeface.MONOSPACE
+            maxLines = 2
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        }
+        statusRow.addView(status, LinearLayout.LayoutParams(0, -2, 1f))
+        statusRow.setOnClickListener { if (!captureActive) requestCaptureAgain() }
+        body.addView(statusRow)
+
+        // ── Tombol bawah: TUTUP & SEMBUNYIKAN ─────────────────────────
+        fun pillBtn(icon: IconView.Icon, label: String, tint: Int, bg: Int, stroke: Int, action: () -> Unit) =
+            LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER
+                setPadding(dp(10), dp(11), dp(10), dp(11))
+                isClickable = true; isFocusable = true
+                background = Ui.ripple(
+                    Ui.alpha(pal.accent, 70),
+                    Ui.rect(bg, dp(14).toFloat(), stroke, dp(1)),
+                    dp(14).toFloat()
+                )
+                pressable(0.95f)
+                setOnClickListener { it.haptic(); action() }
+                addView(IconView(this@ScannerService, icon, tint, 2.3f),
+                    LinearLayout.LayoutParams(dp(14), dp(14)).also { it.marginEnd = dp(7) })
+                addView(TextView(this@ScannerService).apply {
+                    text = label; textSize = 10.5f
+                    setTextColor(tint)
+                    typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
+                    letterSpacing = .1f
+                    maxLines = 1
+                })
+            }
+        val closeBtn = pillBtn(
+            IconView.Icon.CLOSE, "TUTUP", Ui.alpha(pal.text, 190),
+            Ui.alpha(pal.surface, 215), Ui.alpha(pal.text, 40)
+        ) { hideMenu() }
+        val hideLogoBtn = pillBtn(
+            IconView.Icon.EYE_OFF, "SEMBUNYIKAN", pal.accent,
+            Ui.alpha(pal.accent, 26), Ui.alpha(pal.accent, 120)
+        ) { setBubbleHidden(true) }
+        val bottomRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        bottomRow.addView(closeBtn, LinearLayout.LayoutParams(0, -2, 0.85f))
+        bottomRow.addView(hideLogoBtn, LinearLayout.LayoutParams(0, -2, 1.15f).also { it.marginStart = dp(8) })
+        body.addView(bottomRow, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(10) })
+        content.addView(body)
+
+        menuAnimItems.addAll(listOf(header, primary, pager, dotsRow, statusRow, bottomRow))
+
+        // ── Panel ─────────────────────────────────────────────────────
+        val rain = MatrixRainView(this).apply {
+            alpha = 0.16f
+            frameDelay = 90L
+            setColor(accent)
+        }
+        val grip = IconView(this, IconView.Icon.RESIZE, Ui.alpha(accent, 170)).apply {
+            setPadding(dp(12), dp(12), dp(5), dp(5))
+        }
+        val newPanel = FloatingPanel(
+            this, rain, content, grip, baseW, dp(20).toFloat(), accent, pal.accent2, menuScale
+        ) { s, done -> onPanelScaled(s, done) }
+        newPanel.background = Ui.grad(
+            intArrayOf(
+                Ui.alpha(Ui.mix(pal.bg, pal.surfaceHi, 0.55f), 244),
+                Ui.alpha(pal.bgDeep, 246)
+            ),
+            GradientDrawable.Orientation.TOP_BOTTOM, 0f
+        )
+        newPanel.visibility = View.GONE
+        menuOpen = false
+
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT, type,
+            overlayFlags, PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = if (menuX >= 0) menuX else (dm.widthPixels - (baseW * menuScale).toInt() - dp(90)).coerceAtLeast(dp(8))
+            y = if (menuY >= 0) menuY else (dm.heightPixels / 2 - dp(170)).coerceAtLeast(dp(24))
+        }
+        panelParams = params
+        panel = newPanel
+        wm.addView(newPanel, params)
+        clampPanel(params, newPanel)
+    }
+
+    /** Tombol utama (CTA) berwarna gradien penuh. */
+    private fun primaryButton(title: String, subtitle: String, pal: Ui.Palette, action: () -> Unit): View =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(14), dp(12), dp(14))
+            isClickable = true; isFocusable = true
+            background = Ui.ripple(
+                Ui.alpha(pal.onAccent, 60),
+                Ui.grad(intArrayOf(pal.accent, pal.accent2), GradientDrawable.Orientation.LEFT_RIGHT, dp(16).toFloat()),
+                dp(16).toFloat()
+            )
+            val chip = FrameLayout(this@ScannerService).apply {
+                background = Ui.rect(Ui.alpha(pal.onAccent, 34), dp(12).toFloat())
+            }
+            chip.addView(IconView(this@ScannerService, IconView.Icon.BOLT, pal.onAccent),
+                FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER))
+            addView(chip, LinearLayout.LayoutParams(dp(38), dp(38)))
+            val col = LinearLayout(this@ScannerService).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, -2, 1f).also { it.marginStart = dp(12) }
+            }
+            col.addView(TextView(this@ScannerService).apply {
+                text = title; textSize = 14.5f
+                setTextColor(pal.onAccent)
+                typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
+                letterSpacing = .06f
+            })
+            col.addView(TextView(this@ScannerService).apply {
+                text = subtitle; textSize = 10f
+                setTextColor(Ui.alpha(pal.onAccent, 205))
+                setPadding(0, dp(2), 0, 0)
+            })
+            addView(col)
+            addView(IconView(this@ScannerService, IconView.Icon.CHEVRON, Ui.alpha(pal.onAccent, 215), 2.4f),
+                LinearLayout.LayoutParams(dp(18), dp(18)))
+            pressable(0.97f)
+            setOnClickListener { it.haptic(); action() }
+        }
+
+    /** Kartu aksi kecil untuk grid 2 kolom. */
+    private fun menuTile(
+        icon: IconView.Icon, title: String, subtitle: String, pal: Ui.Palette, action: () -> Unit
+    ): View = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(12), dp(12), dp(12), dp(12))
+        isClickable = true; isFocusable = true
+        background = Ui.ripple(
+            Ui.alpha(pal.accent, 70),
+            Ui.grad(
+                intArrayOf(Ui.alpha(pal.surfaceHi, 215), Ui.alpha(pal.surface, 215)),
+                GradientDrawable.Orientation.TOP_BOTTOM, dp(14).toFloat(), Ui.alpha(pal.accent, 48), dp(1)
+            ),
+            dp(14).toFloat()
+        )
+        val chip = FrameLayout(this@ScannerService).apply {
+            background = Ui.rect(Ui.alpha(pal.accent, 30), dp(10).toFloat())
+        }
+        chip.addView(IconView(this@ScannerService, icon, pal.accent),
+            FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER))
+        addView(chip, LinearLayout.LayoutParams(dp(32), dp(32)))
+        addView(TextView(this@ScannerService).apply {
+            text = title; textSize = 12.5f
+            setTextColor(pal.text)
+            typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
+            letterSpacing = .05f
+            setPadding(0, dp(10), 0, 0)
+        })
+        addView(TextView(this@ScannerService).apply {
+            text = subtitle; textSize = 10f
+            setTextColor(Ui.alpha(pal.text, 125))
+            setPadding(0, dp(2), 0, 0)
+        })
+        pressable(0.95f)
+        setOnClickListener { it.haptic(); action() }
+    }
+
+    /** Jaga agar menu tidak keluar layar (header selalu bisa dijangkau). */
+    private fun clampPanel(p: WindowManager.LayoutParams, pn: FloatingPanel) {
+        val dm = resources.displayMetrics
+        val w = pn.scaledWidth()
+        val h = pn.scaledHeight()
+        p.x = p.x.coerceIn(0, maxOf(0, dm.widthPixels - w))
+        p.y = p.y.coerceIn(0, maxOf(0, dm.heightPixels - h))
+    }
+
+    private fun onPanelScaled(s: Float, done: Boolean) {
+        menuScale = s
+        val p = panelParams ?: return
+        val pn = panel ?: return
+        clampPanel(p, pn)
+        try { wm.updateViewLayout(pn, p) } catch (_: Exception) {}
+        if (done) savePanelState()
+    }
+
+    private fun savePanelState() {
+        val p = panelParams ?: return
+        menuX = p.x
+        menuY = p.y
+        prefs.edit().putFloat("menu_scale", menuScale)
+            .putInt("menu_x", p.x).putInt("menu_y", p.y).apply()
+    }
+
+    private fun panelDragListener() = object : View.OnTouchListener {
+        private var downX = 0f
+        private var downY = 0f
+        private var startX = 0
+        private var startY = 0
+        override fun onTouch(v: View, event: MotionEvent): Boolean {
+            val p = panelParams ?: return false
+            val pn = panel ?: return false
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = event.rawX
+                    downY = event.rawY
+                    startX = p.x
+                    startY = p.y
+                    pn.dragging = true
+                    v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                    return true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    p.x = startX + (event.rawX - downX).toInt()
+                    p.y = startY + (event.rawY - downY).toInt()
+                    clampPanel(p, pn)
+                    try { wm.updateViewLayout(pn, p) } catch (_: Exception) {}
+                    return true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    pn.dragging = false
+                    savePanelState()
+                    return true
+                }
+            }
+            return false
+        }
+    }
+
+    /** Tombol baris sederhana (dipakai overlay hasil). Gaya mengikuti tema aktif. */
+    private fun menuButton(icon: String, title: String, subtitle: String, accent: Int, action: () -> Unit): View {
+        val pal = currentPal()
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(13), dp(14), dp(13))
+            isClickable = true; isFocusable = true
+            background = Ui.ripple(
+                Ui.alpha(accent, 70),
+                Ui.grad(
+                    intArrayOf(Ui.alpha(pal.surfaceHi, 215), Ui.alpha(pal.surface, 215)),
+                    GradientDrawable.Orientation.TOP_BOTTOM, dp(14).toFloat(), Ui.alpha(accent, 55), dp(1)
+                ),
+                dp(14).toFloat()
+            )
+            addView(TextView(this@ScannerService).apply {
+                text = icon; textSize = 16f; setTextColor(accent)
+                setPadding(0, 0, dp(12), 0)
+                gravity = Gravity.CENTER_VERTICAL
+            })
+            val col = LinearLayout(this@ScannerService).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+            }
+            col.addView(TextView(this@ScannerService).apply {
+                text = title; textSize = 13.5f; setTextColor(pal.text)
+                typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
+                letterSpacing = .05f
+            })
+            if (subtitle.isNotEmpty()) col.addView(TextView(this@ScannerService).apply {
+                text = subtitle; textSize = 10f
+                setTextColor(Ui.alpha(pal.text, 130))
+                setPadding(0, dp(3), 0, 0)
+            })
+            addView(col)
+            pressable(0.97f)
+            setOnClickListener { it.haptic(); action() }
+            layoutParams = LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(8) }
+        }
+    }
+
+    private fun toggleMenu() {
+        if (menuOpen) hideMenu() else showMenu()
+    }
+
+    private fun showMenu() {
+        val p = panel ?: return
+        menuOpen = true
+        p.animate().cancel()
+        p.alpha = 0f
+        p.scaleX = 0.9f
+        p.scaleY = 0.9f
+        menuAnimItems.forEach { it.animate().cancel(); it.alpha = 0f }
+        menuPager?.resetToFirstPage()
+        p.visibility = View.VISIBLE
+        // Setelah ukuran diketahui: jaga di dalam layar, lalu mekar dari arah bubble.
+        p.doOnNextLayout {
+            menuPager?.resetToFirstPage()
+            val pp = panelParams
+            if (pp != null) {
+                clampPanel(pp, p)
+                try { wm.updateViewLayout(p, pp) } catch (_: Exception) {}
+            }
+            val bp = bubbleParams
+            val dm = resources.displayMetrics
+            if (bp != null && pp != null) {
+                p.pivotX = (dm.widthPixels - bp.x - bp.width / 2f - pp.x).coerceIn(0f, p.width.toFloat())
+                p.pivotY = (dm.heightPixels / 2f + bp.y - pp.y).coerceIn(0f, p.height.toFloat())
+            }
+            if (!menuOpen) return@doOnNextLayout
+            p.animate().alpha(1f).scaleX(1f).scaleY(1f)
+                .setDuration(260).setInterpolator(DecelerateInterpolator(2f)).start()
+            // Item naik satu per satu.
+            menuAnimItems.forEachIndexed { i, v ->
+                v.translationY = dp(10).toFloat()
+                v.animate().alpha(1f).translationY(0f)
+                    .setStartDelay(40L + i * 45L).setDuration(300)
+                    .setInterpolator(DecelerateInterpolator(2f)).start()
+            }
+        }
+        bubble?.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+    }
+
+    private fun hideMenu() {
+        val p = panel ?: return
+        if (!menuOpen) return
+        menuOpen = false
+        p.animate().cancel()
+        p.animate().alpha(0f).scaleX(0.92f).scaleY(0.92f).setDuration(160)
+            .setInterpolator(AccelerateDecelerateInterpolator())
+            .withEndAction {
+                if (!menuOpen) {
+                    p.visibility = View.GONE
+                    p.alpha = 1f
+                    p.scaleX = 1f
+                    p.scaleY = 1f
+                }
+            }.start()
+    }
+
+    private fun showCalculator() {
+        val pal = currentPal()
+        val accent = pal.accent
+        val type = if (Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                   else WindowManager.LayoutParams.TYPE_PHONE
+
+        var expression = ""
+        var justEvaluated = false
+        val dm = resources.displayMetrics
+        val baseW = minOf(dp(304), dm.widthPixels - dp(16)).coerceAtLeast(dp(220))
+
+        // ── Konten (dibungkus panel scalable di bawah) ─────────────────
+        val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+        // ── Display ──────────────────────────────────────────────────
+        val displayExpr = TextView(this).apply {
+            text = ""; textSize = 12.5f; gravity = Gravity.END
+            setTextColor(Ui.alpha(accent, 155))
+            typeface = android.graphics.Typeface.MONOSPACE
+            setSingleLine(true)
+            ellipsize = android.text.TextUtils.TruncateAt.START
+        }
+        val displayResult = TextView(this).apply {
+            text = "0"; textSize = 34f; gravity = Gravity.END
+            setTextColor(pal.text)
+            typeface = android.graphics.Typeface.create("sans-serif-light", android.graphics.Typeface.NORMAL)
+            setSingleLine(true)
+            ellipsize = android.text.TextUtils.TruncateAt.START
+        }
+
+        fun updateDisplay() {
+            displayExpr.text = expression
+            if (justEvaluated) return
+            val preview = evaluateExpression(expression)
+            displayResult.text = when {
+                preview != null && expression.isNotEmpty() ->
+                    String.format(Locale.US, "%.8f", preview).trimEnd('0').trimEnd('.')
+                expression.isEmpty() -> "0"
+                else -> expression.takeLast(14)
+            }
+        }
+
+        // ── Header (drag) ────────────────────────────────────────────
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(12), dp(14), dp(10))
+            background = Ui.grad(
+                intArrayOf(Ui.alpha(pal.surfaceHi, 240), Ui.alpha(pal.surface, 230)),
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                dp(22).toFloat()
+            )
+        }
+        val iconBox = FrameLayout(this).apply {
+            background = Ui.rect(Ui.alpha(accent, 32), dp(12).toFloat())
+        }
+        iconBox.addView(IconView(this, IconView.Icon.CALC, accent),
+            FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER))
+        header.addView(iconBox, LinearLayout.LayoutParams(dp(36), dp(36)))
+        val titleCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f).also { it.marginStart = dp(10) }
+        }
+        titleCol.addView(TextView(this).apply {
+            text = "KALKULATOR"; textSize = 14f
+            setTextColor(pal.text)
+            typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
+            letterSpacing = .06f
+        })
+        titleCol.addView(TextView(this).apply {
+            text = "MANUAL INPUT"; textSize = 9f
+            setTextColor(Ui.alpha(accent, 170)); letterSpacing = .18f
+            setPadding(0, dp(2), 0, 0)
+        })
+        header.addView(titleCol)
+        val closeBtn = FrameLayout(this).apply {
+            background = Ui.rect(Ui.alpha(pal.text, 12), dp(10).toFloat())
+            isClickable = true; isFocusable = true
+            pressable(0.90f)
+        }
+        closeBtn.addView(IconView(this, IconView.Icon.CLOSE, Ui.alpha(pal.text, 180), 2.4f),
+            FrameLayout.LayoutParams(dp(14), dp(14), Gravity.CENTER))
+        val backBtnCalc = FrameLayout(this).apply {
+            background = Ui.rect(Ui.alpha(pal.text, 12), dp(10).toFloat())
+            isClickable = true; isFocusable = true; pressable(0.88f)
+        }
+        backBtnCalc.addView(IconView(this, IconView.Icon.CHEVRON, Ui.alpha(pal.text, 190), 2.5f),
+            FrameLayout.LayoutParams(dp(14), dp(14), Gravity.CENTER))
+        header.addView(backBtnCalc, LinearLayout.LayoutParams(dp(34), dp(34)).also { it.marginEnd = dp(8) })
+        header.addView(closeBtn, LinearLayout.LayoutParams(dp(32), dp(32)))
+        content.addView(header)
+
+        // Gradien divider
+        content.addView(View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(-1, dp(1))
+            background = Ui.grad(
+                intArrayOf(Color.TRANSPARENT, Ui.alpha(accent, 100), Color.TRANSPARENT),
+                GradientDrawable.Orientation.LEFT_RIGHT, 0f
+            )
+        })
+
+        // ── Display area ─────────────────────────────────────────────
+        val displayArea = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.END
+            setPadding(dp(20), dp(14), dp(20), dp(10))
+            background = Ui.rect(Ui.alpha(accent, 10), 0f)
+        }
+        displayArea.addView(displayExpr, LinearLayout.LayoutParams(-1, -2))
+        displayArea.addView(displayResult, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(4) })
+        content.addView(displayArea)
+
+        content.addView(View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(-1, dp(1))
+            background = Ui.rect(Ui.alpha(pal.text, 18), 0f)
+        })
+
+        // ── Tombol ───────────────────────────────────────────────────
+        fun calcBtn(label: String, kind: Int): View {
+            // kind: 0=angka, 1=operator, 2=fungsi, 3=equals
+            val bg = when (kind) {
+                1 -> Ui.rect(Ui.alpha(accent, 32), dp(14).toFloat(), Ui.alpha(accent, 50), dp(1))
+                2 -> Ui.rect(Ui.alpha(pal.text, 14), dp(14).toFloat(), Ui.alpha(pal.text, 22), dp(1))
+                3 -> Ui.grad(intArrayOf(accent, pal.accent2), GradientDrawable.Orientation.TL_BR, dp(14).toFloat())
+                else -> Ui.rect(Ui.alpha(pal.surfaceHi, 200), dp(14).toFloat(), Ui.alpha(pal.text, 14), dp(1))
+            }
+            val textColor = when (kind) {
+                3 -> pal.onAccent
+                1 -> accent
+                2 -> Ui.alpha(pal.text, 185)
+                else -> pal.text
+            }
+            return TextView(this).apply {
+                text = label; textSize = 19f; gravity = Gravity.CENTER
+                setTextColor(textColor)
+                typeface = when (kind) {
+                    1, 3 -> android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
+                    else -> android.graphics.Typeface.create("sans-serif", android.graphics.Typeface.NORMAL)
+                }
+                background = Ui.ripple(Ui.alpha(if (kind == 3) pal.onAccent else accent, 55), bg, dp(14).toFloat())
+                pressable(if (kind == 3) 0.95f else 0.93f)
+            }
+        }
+
+        val grid = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(10), dp(10), dp(10), dp(14))
+        }
+        val rows = listOf(
+            listOf("C" to 2, "( )" to 1, "%" to 1, "÷" to 1),
+            listOf("7" to 0, "8" to 0, "9" to 0, "×" to 1),
+            listOf("4" to 0, "5" to 0, "6" to 0, "−" to 1),
+            listOf("1" to 0, "2" to 0, "3" to 0, "+" to 1),
+            listOf("±" to 2, "0" to 0, "." to 0, "=" to 3)
+        )
+        for ((ri, row) in rows.withIndex()) {
+            val rowLayout = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(-1, -2)
+                    .also { if (ri > 0) it.topMargin = dp(7) }
+            }
+            for ((ci, pair) in row.withIndex()) {
+                val (label, kind) = pair
+                val btn = calcBtn(label, kind)
+                btn.layoutParams = LinearLayout.LayoutParams(0, dp(54), 1f)
+                    .also { if (ci > 0) it.marginStart = dp(7) }
+                btn.setOnClickListener {
+                    btn.performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY)
+                    when (label) {
+                        "C" -> { expression = ""; justEvaluated = false; displayResult.text = "0"; displayExpr.text = "" }
+                        "=" -> {
+                            val res = evaluateExpression(expression)
+                            if (res != null) {
+                                val fmt = String.format(Locale.US, "%.8f", res).trimEnd('0').trimEnd('.')
+                                displayExpr.text = "$expression ="
+                                displayResult.text = fmt
+                                expression = fmt; justEvaluated = true
+                            } else { displayResult.text = "ERROR" }
+                            return@setOnClickListener
+                        }
+                        "÷" -> { if (justEvaluated) justEvaluated = false; expression += "/" }
+                        "×" -> { if (justEvaluated) justEvaluated = false; expression += "*" }
+                        "−" -> { if (justEvaluated) justEvaluated = false; expression += "-" }
+                        "( )" -> {
+                            if (justEvaluated) justEvaluated = false
+                            val opens = expression.count { it == '(' }
+                            val closes = expression.count { it == ')' }
+                            expression += if (opens > closes) ")" else "("
+                        }
+                        "±" -> {
+                            val num = evaluateExpression(expression)
+                            if (num != null) {
+                                expression = String.format(Locale.US, "%.8f", -num).trimEnd('0').trimEnd('.')
+                                justEvaluated = false
+                            }
+                        }
+                        else -> { if (justEvaluated) { expression = ""; justEvaluated = false }; expression += label }
+                    }
+                    updateDisplay()
+                }
+                rowLayout.addView(btn)
+            }
+            grid.addView(rowLayout)
+        }
+        content.addView(grid)
+
+        // ── Window ───────────────────────────────────────────────────
+        val calcParams = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT, type,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply { gravity = Gravity.CENTER
+            softInputMode = android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE }
+
+        val calcBg = Ui.grad(
+            intArrayOf(Ui.alpha(Ui.mix(pal.bg, pal.surfaceHi, 0.6f), 248), Ui.alpha(pal.bgDeep, 250)),
+            GradientDrawable.Orientation.TOP_BOTTOM, dp(22).toFloat(),
+            Ui.alpha(accent, 90), dp(1)
+        )
+        val root = wrapScalablePanel(content, baseW, accent, pal.accent2, "scale_calc", calcBg, calcParams)
+
+        // Pop-in animation (alpha/scale di-set SEBELUM addView agar tidak ada kedipan)
+        root.alpha = 0f; root.scaleX = 0.82f; root.scaleY = 0.82f
+        try { wm.addView(root, calcParams) } catch (_: Exception) { return }
+
+        root.animate().alpha(1f).scaleX(1f).scaleY(1f)
+            .setDuration(260).setInterpolator(android.view.animation.OvershootInterpolator(1.6f)).start()
+
+        // Drag header
+        header.setOnTouchListener(object : View.OnTouchListener {
+            private var dx = 0f; private var dy = 0f
+            private var sx = 0; private var sy = 0
+            override fun onTouch(v: View, e: MotionEvent): Boolean {
+                when (e.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> { dx = e.rawX; dy = e.rawY; sx = calcParams.x; sy = calcParams.y; return true }
+                    MotionEvent.ACTION_MOVE -> {
+                        calcParams.x = sx + (e.rawX - dx).toInt()
+                        calcParams.y = sy + (e.rawY - dy).toInt()
+                        try { wm.updateViewLayout(root, calcParams) } catch (_: Exception) {}
+                        return true
+                    }
+                }
+                return false
+            }
+        })
+        backBtnCalc.setOnClickListener {
+            root.animate().alpha(0f).scaleX(0.82f).scaleY(0.82f).setDuration(180)
+                .setInterpolator(android.view.animation.AccelerateInterpolator(1.4f))
+                .withEndAction { try { wm.removeView(root) } catch (_: Exception) {}; showMenu() }.start()
+        }
+        closeBtn.setOnClickListener {
+            root.animate().alpha(0f).scaleX(0.82f).scaleY(0.82f).setDuration(180)
+                .setInterpolator(android.view.animation.AccelerateInterpolator(1.4f))
+                .withEndAction { try { wm.removeView(root) } catch (_: Exception) {} }.start()
+        }
+    }
+
+
+    /**
+     * Bungkus [content] dengan FloatingPanel agar panel bisa di-resize dengan HALUS —
+     * seret pojok kanan-bawah atau cubit (pinch) — persis seperti menu utama,
+     * lengkap dengan border gradien yang ikut "bernapas" dan membesar proporsional.
+     * Skala disimpan di prefs[scaleKey] supaya diingat lain kali panel ini dibuka.
+     * [windowParams] di-update otomatis tiap skala berubah agar jendela ikut membesar/mengecil.
+     */
+    private fun wrapScalablePanel(
+        content: View,
+        baseWidthPx: Int,
+        accent: Int,
+        accent2: Int,
+        scaleKey: String,
+        bg: android.graphics.drawable.Drawable,
+        windowParams: WindowManager.LayoutParams,
+        cornerPx: Float = dp(22).toFloat(),
+        elevationPx: Float = dp(24).toFloat()
+    ): FloatingPanel {
+        val grip = IconView(this, IconView.Icon.RESIZE, Ui.alpha(accent, 170)).apply {
+            setPadding(dp(12), dp(12), dp(5), dp(5))
+        }
+        val rain = View(this) // placeholder transparan, tanpa efek matrix-rain
+        val savedScale = prefs.getFloat(scaleKey, 1f).coerceIn(FloatingPanel.MIN_SCALE, FloatingPanel.MAX_SCALE)
+        lateinit var panel: FloatingPanel
+        panel = FloatingPanel(this, rain, content, grip, baseWidthPx, cornerPx, accent, accent2, savedScale) { s, done ->
+            try { wm.updateViewLayout(panel, windowParams) } catch (_: Exception) {}
+            if (done) prefs.edit().putFloat(scaleKey, s).apply()
+        }
+        panel.background = bg
+        panel.elevation = elevationPx
+        return panel
+    }
+
+    /**
+     * ScrollView yang MEMBATASI tingginya sendiri ke [maxHeightProvider] px, berapa pun
+     * spec tinggi yang diberikan induknya. Dipakai di dalam panel yang di-resize lewat skala
+     * (FloatingPanel mengukur kontennya dengan tinggi UNSPECIFIED / menyesuaikan konten),
+     * supaya daftar yang panjang (chat, dsb) tidak melebar menampung semua item sekaligus —
+     * tetap dibatasi lalu discroll, sekaligus tetap ikut membesar/mengecil saat panel di-scale.
+     */
+    private fun cappedScrollView(maxHeightProvider: () -> Int): ScrollView =
+        object : ScrollView(this) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val capped = MeasureSpec.makeMeasureSpec(maxHeightProvider(), MeasureSpec.AT_MOST)
+                super.onMeasure(widthMeasureSpec, capped)
+            }
+        }.apply {
+            isVerticalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+        }
+
+    private fun evaluateExpression(expression: String): Double? {
+        val source = expression.replace(" ", "").replace(',', '.')
+        if (source.isBlank() || !source.matches(Regex("[0-9.+\\-*/()]+"))) return null
+        return try {
+            class Parser(private val s: String) {
+                var i = 0
+                fun parse(): Double {
+                    val v = expr()
+                    if (i != s.length || !v.isFinite()) throw IllegalArgumentException()
+                    return v
+                }
+                private fun expr(): Double {
+                    var v = term()
+                    while (i < s.length && (s[i] == '+' || s[i] == '-')) {
+                        val op = s[i++]; val r = term()
+                        v = if (op == '+') v + r else v - r
+                    }
+                    return v
+                }
+                private fun term(): Double {
+                    var v = factor()
+                    while (i < s.length && (s[i] == '*' || s[i] == '/')) {
+                        val op = s[i++]; val r = factor()
+                        if (op == '/' && r == 0.0) throw IllegalArgumentException()
+                        v = if (op == '*') v * r else v / r
+                    }
+                    return v
+                }
+                private fun factor(): Double {
+                    if (i < s.length && (s[i] == '+' || s[i] == '-')) {
+                        val sign = s[i++]
+                        val n = factor()
+                        return if (sign == '-') -n else n
+                    }
+                    if (i < s.length && s[i] == '(') {
+                        i++; val v = expr()
+                        if (i >= s.length || s[i++] != ')') throw IllegalArgumentException()
+                        return v
+                    }
+                    val begin = i
+                    while (i < s.length && (s[i].isDigit() || s[i] == '.')) i++
+                    if (begin == i) throw IllegalArgumentException()
+                    return s.substring(begin, i).toDouble()
+                }
+            }
+            Parser(source).parse()
+        } catch (_: Exception) { null }
+    }
+
+    private fun showSettings() {
+        val pal = currentPal()
+        val accent = pal.accent
+        val dm = resources.displayMetrics
+        val type = if (Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                   else WindowManager.LayoutParams.TYPE_PHONE
+
+        // ── Overlay dim ───────────────────────────────────────────────
+        val dim = View(this).apply {
+            setBackgroundColor(Color.argb(140, 0, 0, 0))
+        }
+        val dimParams = WindowManager.LayoutParams(
+            -1, -1, type,
+            WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
+            PixelFormat.TRANSLUCENT
+        ).apply { gravity = Gravity.TOP or Gravity.START }
+
+        // ── Root card ─────────────────────────────────────────────────
+        // Latar & border kartu dipasang di FloatingPanel (agar bisa di-resize), bukan di kartu.
+        val settingsBg = Ui.grad(
+            intArrayOf(
+                Ui.alpha(Ui.mix(pal.bg, pal.surfaceHi, 0.65f), 252),
+                Ui.alpha(pal.bgDeep, 254)
+            ),
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            dp(26).toFloat(), Ui.alpha(accent, 70), dp(1)
+        )
+        val card = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val cardW = minOf((dm.widthPixels * 0.92f).toInt(), dp(420))
+        val cardParams = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT, type,
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
+            PixelFormat.TRANSLUCENT
+        ).apply { gravity = Gravity.CENTER }
+        var rootRef: FloatingPanel? = null   // panel yang bisa di-resize (diisi sebelum ditampilkan)
+
+        fun dismiss() {
+            val target: View = rootRef ?: card
+            target.animate().alpha(0f).translationY(dp(24).toFloat()).scaleX(0.94f).scaleY(0.94f)
+                .setDuration(200).setInterpolator(android.view.animation.AccelerateInterpolator(1.4f))
+                .withEndAction {
+                    try { wm.removeView(target) } catch (_: Exception) {}
+                    try { wm.removeView(dim) } catch (_: Exception) {}
+                }.start()
+            dim.animate().alpha(0f).setDuration(180).start()
+        }
+
+        // ── Header ────────────────────────────────────────────────────
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(20), dp(20), dp(20), dp(16))
+            background = Ui.grad(
+                intArrayOf(Ui.alpha(pal.surfaceHi, 240), Ui.alpha(pal.surface, 215)),
+                GradientDrawable.Orientation.TOP_BOTTOM, dp(26).toFloat()
+            )
+        }
+        val iconTile = FrameLayout(this).apply {
+            background = Ui.grad(
+                intArrayOf(Ui.alpha(accent, 70), Ui.alpha(pal.accent2, 22)),
+                GradientDrawable.Orientation.TL_BR, dp(14).toFloat(), Ui.alpha(accent, 110), dp(1)
+            )
+        }
+        iconTile.addView(IconView(this, IconView.Icon.SLIDERS, accent, 2f),
+            FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER))
+        header.addView(iconTile, LinearLayout.LayoutParams(dp(44), dp(44)))
+        val hCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f).also { it.marginStart = dp(14) }
+        }
+        hCol.addView(TextView(this).apply {
+            text = "PENGATURAN"; textSize = 18f; setTextColor(pal.text)
+            typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
+            letterSpacing = .06f
+        })
+        hCol.addView(TextView(this).apply {
+            text = "SCANER AI CONFIG"; textSize = 9.5f
+            setTextColor(Ui.alpha(accent, 175)); letterSpacing = .20f
+            setPadding(0, dp(3), 0, 0)
+        })
+        header.addView(hCol)
+        val xBtn = FrameLayout(this).apply {
+            background = Ui.rect(Ui.alpha(pal.text, 10), dp(10).toFloat())
+            isClickable = true; isFocusable = true; pressable(0.88f)
+            setOnClickListener { it.haptic(); dismiss() }
+        }
+        xBtn.addView(IconView(this, IconView.Icon.CLOSE, Ui.alpha(pal.text, 170), 2.4f),
+            FrameLayout.LayoutParams(dp(14), dp(14), Gravity.CENTER))
+        header.addView(xBtn, LinearLayout.LayoutParams(dp(32), dp(32)))
+        card.addView(header)
+
+        card.addView(View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(-1, dp(1))
+            background = Ui.grad(
+                intArrayOf(Color.TRANSPARENT, Ui.alpha(accent, 85), Color.TRANSPARENT),
+                GradientDrawable.Orientation.LEFT_RIGHT, 0f
+            )
+        })
+
+        // ── Body (scrollable) ────────────────────────────────────────
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(20), dp(20), dp(4))
+        }
+        // Tinggi area scroll mengikuti skala panel supaya tombol SIMPAN tidak terpotong
+        // di layar saat panel diperbesar (skala 1 = 60% tinggi layar, seperti sebelumnya).
+        val scroll = object : ScrollView(this) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val s = rootRef?.panelScale ?: 1f
+                val h = minOf(
+                    (dm.heightPixels * 0.60f).toInt(),
+                    (dm.heightPixels * 0.94f / s).toInt() - dp(190)
+                ).coerceAtLeast(dp(140))
+                super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY))
+            }
+        }.apply {
+            isVerticalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            addView(body)
+        }
+        card.addView(scroll, LinearLayout.LayoutParams(-1, -2))
+
+        // ── Nama menu ─────────────────────────────────────────────────
+        body.addView(settingLabel("NAMA MENU", accent, pal))
+        val titleInput = EditText(ContextThemeWrapper(this, android.R.style.Theme_DeviceDefault)).apply {
+            setText(menuTitle); hint = "Nama menu"; setSingleLine(true)
+            textSize = 15f; setTextColor(pal.text)
+            setHintTextColor(Ui.alpha(pal.text, 60))
+            typeface = android.graphics.Typeface.create("sans-serif", android.graphics.Typeface.NORMAL)
+            setPadding(dp(14), dp(13), dp(14), dp(13))
+            background = Ui.grad(
+                intArrayOf(Ui.alpha(pal.surfaceHi, 220), Ui.alpha(pal.surface, 210)),
+                GradientDrawable.Orientation.TOP_BOTTOM, dp(14).toFloat(), Ui.alpha(accent, 65), dp(1)
+            )
+            layoutParams = LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(10); it.bottomMargin = dp(22) }
+        }
+        body.addView(titleInput)
+
+        // ── AI PROVIDER SELECTOR ───────────────────────────────────────
+        // Data class provider
+        data class AiProvider(val name: String, val icon: String, val url: String, val model: String, val authType: String, val hint: String)
+        val providers = listOf(
+            AiProvider("Groq",        "⚡", "https://api.groq.com/openai/v1/chat/completions",                        "openai/gpt-oss-20b",                  "bearer", "gsk_..."),
+            AiProvider("OpenAI",      "🤖", "https://api.openai.com/v1/chat/completions",                             "gpt-4o-mini",                         "bearer", "sk-..."),
+            AiProvider("Gemini",      "✨", "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent", "gemini-2.0-flash", "gemini", "AIza..."),
+            AiProvider("Anthropic",   "🧠", "https://api.anthropic.com/v1/messages",                                  "claude-haiku-5-5",                    "anthropic", "sk-ant-..."),
+            AiProvider("OpenRouter",  "🔀", "https://openrouter.ai/api/v1/chat/completions",                          "meta-llama/llama-3.1-8b-instruct:free","bearer", "sk-or-..."),
+            AiProvider("DeepSeek",    "🌊", "https://api.deepseek.com/v1/chat/completions",                           "deepseek-chat",                       "bearer", "sk-..."),
+            AiProvider("Mistral",     "💨", "https://api.mistral.ai/v1/chat/completions",                             "mistral-small-latest",                "bearer", "..."),
+            AiProvider("Together AI", "🤝", "https://api.together.xyz/v1/chat/completions",                           "meta-llama/Llama-3-8b-chat-hf",       "bearer", "..."),
+            AiProvider("Custom",      "⚙️", "", "",                                                                   "bearer", "API Key...")
+        )
+
+        var selectedProvider = run {
+            val saved = prefs.getString("ai_provider", "Groq") ?: "Groq"
+            providers.indexOfFirst { it.name == saved }.coerceAtLeast(0)
+        }
+
+        body.addView(settingLabel("PILIH PROVIDER AI", accent, pal))
+
+        // Grid provider 3 kolom
+        val providerGrid = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(10); it.bottomMargin = dp(14) }
+        }
+        val providerCards = mutableListOf<LinearLayout>()
+
+        fun buildProviderCard(idx: Int): LinearLayout {
+            val p2 = providers[idx]
+            val isSel = idx == selectedProvider
+            val c = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                setPadding(dp(8), dp(10), dp(8), dp(10))
+                background = if (isSel)
+                    Ui.grad(intArrayOf(Ui.alpha(accent, 60), Ui.alpha(accent, 25)),
+                        GradientDrawable.Orientation.TOP_BOTTOM, dp(14).toFloat(), Ui.alpha(accent, 120), dp(1))
+                else
+                    Ui.grad(intArrayOf(Ui.alpha(pal.surfaceHi, 200), Ui.alpha(pal.surface, 190)),
+                        GradientDrawable.Orientation.TOP_BOTTOM, dp(14).toFloat(), Ui.alpha(accent, 30), dp(1))
+                isClickable = true; isFocusable = true; pressable(0.95f)
+                layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+            }
+            c.addView(TextView(this).apply {
+                text = p2.icon; textSize = 20f; gravity = Gravity.CENTER
+                setPadding(0, 0, 0, dp(4))
+            })
+            c.addView(TextView(this).apply {
+                text = p2.name; textSize = 10f; gravity = Gravity.CENTER
+                setTextColor(if (isSel) accent else Ui.alpha(pal.text, 180))
+                typeface = if (isSel) android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
+                           else android.graphics.Typeface.create("sans-serif", android.graphics.Typeface.NORMAL)
+            })
+            return c
+        }
+
+        // Build 3 baris grid 3-3-3
+        fun rebuildProviderGrid(apiKeyInput: EditText, apiUrlInput: EditText, apiModelInput: EditText) {
+            providerGrid.removeAllViews()
+            providerCards.clear()
+            val rows = listOf(providers.indices.take(3), providers.indices.drop(3).take(3), providers.indices.drop(6))
+            for (rowIdx in rows) {
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    layoutParams = LinearLayout.LayoutParams(-1, -2).also { if (rowIdx != rows.first()) it.topMargin = dp(6) }
+                }
+                for (idx in rowIdx) {
+                    val card = buildProviderCard(idx)
+                    card.setOnClickListener { v ->
+                        v.haptic()
+                        selectedProvider = idx
+                        val prov = providers[idx]
+                        // Auto-fill URL & model jika bukan Custom dan field masih default
+                        if (prov.name != "Custom") {
+                            apiUrlInput.setText(prov.url)
+                            apiModelInput.setText(prov.model)
+                            apiKeyInput.hint = prov.hint
+                        }
+                        rebuildProviderGrid(apiKeyInput, apiUrlInput, apiModelInput)
+                    }
+                    row.addView(card, LinearLayout.LayoutParams(0, -2, 1f).also {
+                        if (idx != rowIdx.first()) it.marginStart = dp(6)
+                    })
+                    providerCards.add(card)
+                }
+                providerGrid.addView(row)
+            }
+        }
+
+        // Field API Key, URL, Model — dibuat dulu, baru grid di-build
+        fun makeEditText(value: String, hintText: String, bottomMargin: Int = 22): EditText =
+            EditText(ContextThemeWrapper(this, android.R.style.Theme_DeviceDefault)).apply {
+                setText(value); hint = hintText; setSingleLine(true)
+                inputType = android.text.InputType.TYPE_CLASS_TEXT
+                textSize = 12.5f; setTextColor(pal.text)
+                setHintTextColor(Ui.alpha(pal.text, 60))
+                typeface = android.graphics.Typeface.MONOSPACE
+                setPadding(dp(14), dp(13), dp(14), dp(13))
+                background = Ui.grad(
+                    intArrayOf(Ui.alpha(pal.surfaceHi, 220), Ui.alpha(pal.surface, 210)),
+                    GradientDrawable.Orientation.TOP_BOTTOM, dp(14).toFloat(), Ui.alpha(accent, 65), dp(1)
+                )
+                layoutParams = LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(8); it.bottomMargin = dp(bottomMargin) }
+            }
+
+        val savedKey   = prefs.getString("groq_api_key", "") ?: ""
+        val savedUrl   = prefs.getString("api_url", providers[selectedProvider].url) ?: providers[selectedProvider].url
+        val savedModel = prefs.getString("api_model", providers[selectedProvider].model) ?: providers[selectedProvider].model
+        val apiKeyInput  = makeEditText(savedKey, providers[selectedProvider].hint)
+        val apiUrlInput  = makeEditText(savedUrl.ifBlank { providers[selectedProvider].url }, "API Endpoint URL")
+        val apiModelInput= makeEditText(savedModel.ifBlank { providers[selectedProvider].model }, "Nama model", 22)
+
+        // Render grid setelah field siap
+        rebuildProviderGrid(apiKeyInput, apiUrlInput, apiModelInput)
+        body.addView(providerGrid)
+
+        // Info label provider terpilih — diupdate setiap kali provider berganti
+        fun providerInfoText(idx: Int): String {
+            val prov = providers[idx]
+            return "Auth: ${prov.authType.uppercase()}  ·  Format: ${if (prov.authType == "gemini") "Gemini" else if (prov.authType == "anthropic") "Anthropic" else "OpenAI-compatible"}"
+        }
+        val providerInfoLabel = TextView(this).apply {
+            text = providerInfoText(selectedProvider)
+            textSize = 10f
+            setTextColor(Ui.alpha(accent, 160))
+            typeface = android.graphics.Typeface.MONOSPACE
+            setPadding(0, 0, 0, dp(8))
+        }
+        body.addView(providerInfoLabel)
+
+        // Patch: inject providerInfoLabel update ke dalam rebuildProviderGrid logic via post-select hook
+        // Bungkus ulang fungsi rebuildProviderGrid agar update label info
+        fun rebuildProviderGridWithInfo(aKey: EditText, aUrl: EditText, aMod: EditText) {
+            rebuildProviderGrid(aKey, aUrl, aMod)
+            providerInfoLabel.text = providerInfoText(selectedProvider)
+        }
+        // Re-attach click dengan fungsi baru
+        providerGrid.post {
+            // Pasang ulang listener setelah grid dirender pertama kali
+            fun reattachGrid() {
+                providerGrid.removeAllViews()
+                val rows2 = listOf(providers.indices.take(3), providers.indices.drop(3).take(3), providers.indices.drop(6))
+                for (rowIdx in rows2) {
+                    val row2 = LinearLayout(this@ScannerService).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        layoutParams = LinearLayout.LayoutParams(-1, -2).also { if (rowIdx != rows2.first()) it.topMargin = dp(6) }
+                    }
+                    for (idx in rowIdx) {
+                        val card2 = buildProviderCard(idx)
+                        card2.setOnClickListener { v ->
+                            v.haptic()
+                            selectedProvider = idx
+                            val prov = providers[idx]
+                            if (prov.name != "Custom") {
+                                apiUrlInput.setText(prov.url)
+                                apiModelInput.setText(prov.model)
+                                apiKeyInput.hint = prov.hint
+                            }
+                            reattachGrid()
+                            providerInfoLabel.text = providerInfoText(selectedProvider)
+                        }
+                        row2.addView(card2, LinearLayout.LayoutParams(0, -2, 1f).also {
+                            if (idx != rowIdx.first()) it.marginStart = dp(6)
+                        })
+                    }
+                    providerGrid.addView(row2)
+                }
+            }
+            reattachGrid()
+        }
+
+        body.addView(settingLabel("API KEY", accent, pal))
+        body.addView(apiKeyInput)
+
+        body.addView(settingLabel("API URL", accent, pal))
+        body.addView(apiUrlInput)
+
+        body.addView(settingLabel("MODEL AI", accent, pal))
+        body.addView(apiModelInput)
+
+        // ── Opasitas ──────────────────────────────────────────────────
+        val opVal = TextView(this).apply {
+            text = "$bubbleOpacity%"; textSize = 12f
+            setTextColor(accent)
+            typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
+        }
+        val opRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        
+        opRow.addView(opVal)
+        body.addView(settingLabel("OPASITAS BUBBLE", accent, pal))
+        body.addView(opRow, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(6); it.bottomMargin = dp(4) })
+
+        val seek = SeekBar(ContextThemeWrapper(this, android.R.style.Theme_DeviceDefault)).apply {
+            max = 100; progress = bubbleOpacity
+            progressTintList = android.content.res.ColorStateList.valueOf(accent)
+            thumbTintList = android.content.res.ColorStateList.valueOf(accent)
+            layoutParams = LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(10); it.bottomMargin = dp(22) }
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(bar: SeekBar?, value: Int, fromUser: Boolean) {
+                    bubbleOpacity = value.coerceAtLeast(20)
+                    opVal.text = "$bubbleOpacity%"
+                    bubble?.alpha = bubbleOpacity / 100f
+                }
+                override fun onStartTrackingTouch(bar: SeekBar?) {}
+                override fun onStopTrackingTouch(bar: SeekBar?) {}
+            })
+        }
+        body.addView(seek)
+
+        // ── Tema ──────────────────────────────────────────────────────
+        body.addView(settingLabel("TEMA WARNA", accent, pal))
+        val themeNames  = listOf("Matrix Hijau", "Cyber Biru", "Gelap Minimal", "Neon Merah")
+        val themeAccents = listOf(
+            Color.rgb(0,232,122), Color.rgb(65,190,255), Color.rgb(214,214,224), Color.rgb(255,60,84)
+        )
+        var selectedTheme = menuStyle
+
+        // 2×2 grid
+        val themeGrid = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(12); it.bottomMargin = dp(6) }
+        }
+        val themeCards = mutableListOf<LinearLayout>()
+
+        fun buildThemeCard(idx: Int): LinearLayout {
+            val ta = themeAccents[idx]
+            val isSel = idx == selectedTheme
+            val tPal = Ui.palette(idx)
+            val card2 = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(14), dp(13), dp(14), dp(13))
+                background = if (isSel)
+                    Ui.grad(intArrayOf(Ui.alpha(ta, 55), Ui.alpha(ta, 18)),
+                        GradientDrawable.Orientation.LEFT_RIGHT, dp(16).toFloat(), Ui.alpha(ta, 110), dp(1))
+                else Ui.grad(
+                    intArrayOf(Ui.alpha(tPal.surfaceHi, 200), Ui.alpha(tPal.surface, 190)),
+                    GradientDrawable.Orientation.TOP_BOTTOM, dp(16).toFloat(), Ui.alpha(ta, 30), dp(1))
+                isClickable = true; isFocusable = true; pressable(0.97f)
+                layoutParams = LinearLayout.LayoutParams(-1, -2)
+            }
+            // color dot
+            val dot = View(this).apply {
+                background = Ui.rect(ta, dp(6).toFloat())
+                layoutParams = LinearLayout.LayoutParams(dp(12), dp(12)).also { it.marginEnd = dp(12) }
+            }
+            card2.addView(dot)
+            card2.addView(TextView(this).apply {
+                text = themeNames[idx]; textSize = 13.5f
+                setTextColor(if (isSel) ta else Ui.alpha(pal.text, 190))
+                typeface = if (isSel)
+                    android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
+                else android.graphics.Typeface.create("sans-serif", android.graphics.Typeface.NORMAL)
+                layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+            })
+            if (isSel) card2.addView(IconView(this, IconView.Icon.CHECK, ta, 2.6f),
+                LinearLayout.LayoutParams(dp(16), dp(16)))
+            return card2
+        }
+
+        // FIX: hapus render awal tanpa click handler, langsung pakai rebuildThemeGrid
+        fun rebuildThemeGrid() {
+            themeGrid.removeAllViews()
+            for (i in 0..3) {
+                val ci = i
+                val c = buildThemeCard(i)
+                c.setOnClickListener { v ->
+                    v.haptic()
+                    selectedTheme = ci
+                    rebuildThemeGrid()
+                }
+                themeGrid.addView(c, LinearLayout.LayoutParams(-1, -2).also { if (i > 0) it.topMargin = dp(8) })
+            }
+        }
+        rebuildThemeGrid()
+        body.addView(themeGrid)
+        body.addView(View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(-1, dp(20))
+        })
+
+        // ── Action buttons ────────────────────────────────────────────
+        card.addView(View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(-1, dp(1))
+                .also { it.marginStart = dp(0); it.marginEnd = dp(0) }
+            background = Ui.rect(Ui.alpha(pal.text, 15), 0f)
+        })
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), dp(14), dp(16), dp(26))   // ruang untuk grip resize di pojok
+        }
+
+        fun actionBtn(label: String, filled: Boolean = false, danger: Boolean = false): TextView =
+            TextView(this).apply {
+                text = label; textSize = 12.5f; gravity = Gravity.CENTER
+                letterSpacing = .10f
+                typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
+                setPadding(dp(16), dp(11), dp(16), dp(11))
+                val col = if (danger) Color.rgb(255,92,110) else accent
+                setTextColor(if (filled) pal.onAccent else Ui.alpha(pal.text, 180))
+                background = when {
+                    filled -> Ui.ripple(Ui.alpha(pal.onAccent, 55),
+                        Ui.grad(intArrayOf(col, pal.accent2), GradientDrawable.Orientation.LEFT_RIGHT, dp(12).toFloat()),
+                        dp(12).toFloat())
+                    danger -> Ui.ripple(Ui.alpha(col, 55),
+                        Ui.rect(Ui.alpha(col, 20), dp(12).toFloat(), Ui.alpha(col, 60), dp(1)),
+                        dp(12).toFloat())
+                    else -> Ui.ripple(Ui.alpha(pal.text, 40),
+                        Ui.rect(Ui.alpha(pal.text, 12), dp(12).toFloat(), Ui.alpha(pal.text, 25), dp(1)),
+                        dp(12).toFloat())
+                }
+                isClickable = true; isFocusable = true; pressable(0.95f)
+            }
+
+        // ── Toggle fitur ──────────────────────────────────────────────
+        body.addView(settingLabel("FITUR SUARA & HAPTIC", accent, pal))
+
+        fun toggleRow(label: String, desc: String, checked: Boolean, onChange: (Boolean) -> Unit): LinearLayout {
+            var state = checked
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(6), 0, dp(6))
+                layoutParams = LinearLayout.LayoutParams(-1, -2)
+            }
+            val textCol = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+            }
+            textCol.addView(TextView(this).apply {
+                text = label; textSize = 13f
+                setTextColor(pal.text)
+                typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
+            })
+            textCol.addView(TextView(this).apply {
+                text = desc; textSize = 10f
+                setTextColor(android.graphics.Color.argb(140, android.graphics.Color.red(pal.text), android.graphics.Color.green(pal.text), android.graphics.Color.blue(pal.text)))
+            })
+            row.addView(textCol)
+            val toggle = TextView(this).apply {
+                text = if (state) "ON" else "OFF"
+                textSize = 11f
+                setPadding(dp(12), dp(6), dp(12), dp(6))
+                setTextColor(if (state) pal.onAccent else pal.text)
+                background = Ui.ripple(Ui.alpha(accent, 60),
+                    Ui.rect(if (state) accent else Ui.alpha(pal.text, 30), dp(20).toFloat()),
+                    dp(20).toFloat())
+                typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
+                setOnClickListener { v ->
+                    v.haptic()
+                    state = !state
+                    text = if (state) "ON" else "OFF"
+                    setTextColor(if (state) pal.onAccent else pal.text)
+                    background = Ui.ripple(Ui.alpha(accent, 60),
+                        Ui.rect(if (state) accent else Ui.alpha(pal.text, 30), dp(20).toFloat()),
+                        dp(20).toFloat())
+                    onChange(state)
+                }
+            }
+            row.addView(toggle)
+            return row
+        }
+
+        var newSoundEnabled = soundEnabled
+        var newHapticEnabled = hapticEnabled
+        var newVoiceEnabled = voiceEnabled
+        var newScreenReaderEnabled = screenReaderEnabled
+
+        body.addView(toggleRow("SUARA NOTIF", "Beep tiap scan berhasil/gagal", soundEnabled) { newSoundEnabled = it })
+        body.addView(toggleRow("HAPTIC PATTERN", "Getar beda tiap aksi", hapticEnabled) { newHapticEnabled = it })
+        body.addView(toggleRow("VOICE COMMAND", "Ucap mulai/berhenti/reset", voiceEnabled) { newVoiceEnabled = it })
+        body.addView(toggleRow("SCREEN READER", "Baca hasil scan dengan suara", screenReaderEnabled) { newScreenReaderEnabled = it })
+
+        body.addView(View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(-1, dp(1)).also { it.topMargin = dp(8); it.bottomMargin = dp(8) }
+            background = Ui.rect(Ui.alpha(pal.text, 15), 0f)
+        })
+
+        val btnReset  = actionBtn("RESET", danger = true)
+        val btnBatal  = actionBtn("BATAL")
+        val btnSimpan = actionBtn("SIMPAN", filled = true)
+
+        btnRow.addView(btnReset)
+        btnRow.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) })
+        btnRow.addView(btnBatal)
+        btnRow.addView(btnSimpan, LinearLayout.LayoutParams(-2, -2).also { it.marginStart = dp(8) })
+        card.addView(btnRow)
+
+        // ── Wire up buttons ───────────────────────────────────────────
+        btnReset.setOnClickListener {
+            it.haptic()
+            menuScale = 1f; menuX = -1; menuY = -1
+            prefs.edit().remove("menu_x").remove("menu_y").remove("menu_scale").apply()
+            dismiss(); rebuildMenu()
+        }
+        btnBatal.setOnClickListener { it.haptic(); dismiss() }
+        btnSimpan.setOnClickListener {
+            it.haptic()
+            menuTitle = titleInput.text.toString().trim().ifBlank { "SCANER AI" }
+            menuStyle = selectedTheme
+            val newApiKey = apiKeyInput.text.toString().trim()
+            val selProv = providers[selectedProvider]
+            prefs.edit().putString("menu_title", menuTitle)
+                .putInt("bubble_opacity", bubbleOpacity)
+                .putInt("menu_style", menuStyle)
+                .putBoolean("sound_enabled", newSoundEnabled)
+                .putBoolean("haptic_enabled", newHapticEnabled)
+                .putBoolean("voice_enabled", newVoiceEnabled)
+                .putBoolean("screen_reader_enabled", newScreenReaderEnabled)
+                .putString("groq_api_key", newApiKey.ifBlank { "" })
+                .putString("api_url", apiUrlInput.text.toString().trim().ifBlank { selProv.url })
+                .putString("api_model", apiModelInput.text.toString().trim().ifBlank { selProv.model })
+                .putString("ai_provider", selProv.name)
+                .putString("ai_auth_type", selProv.authType)
+                .apply()
+            soundEnabled = newSoundEnabled
+            hapticEnabled = newHapticEnabled
+            HapticGate.enabled = hapticEnabled
+            voiceEnabled = newVoiceEnabled
+            screenReaderEnabled = newScreenReaderEnabled
+            if (voiceEnabled) handler.postDelayed({ startVoiceCommand() }, 500)
+            else stopVoiceCommand()
+            bubble?.alpha = bubbleOpacity / 100f
+            dismiss(); rebuildMenu()
+        }
+        dim.setOnClickListener { dismiss() }
+
+        // ── Show with animation ───────────────────────────────────────
+        // Bungkus dengan FloatingPanel: seret pojok kanan-bawah / cubit untuk resize, seret header untuk geser.
+        val root = wrapScalablePanel(card, cardW, accent, pal.accent2, "scale_settings", settingsBg,
+            cardParams, dp(26).toFloat(), dp(32).toFloat())
+        root.maxScale = minOf(FloatingPanel.MAX_SCALE, (dm.widthPixels - dp(8)).toFloat() / cardW).coerceAtLeast(1f)
+        root.setPanelScale(root.panelScale)
+        rootRef = root
+
+        var dxS = 0f; var dyS = 0f; var sxS = 0; var syS = 0
+        header.setOnTouchListener { _, e ->
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> { dxS = e.rawX; dyS = e.rawY; sxS = cardParams.x; syS = cardParams.y }
+                MotionEvent.ACTION_MOVE -> {
+                    cardParams.x = sxS + (e.rawX - dxS).toInt()
+                    cardParams.y = syS + (e.rawY - dyS).toInt()
+                    try { wm.updateViewLayout(root, cardParams) } catch (_: Exception) {}
+                }
+            }
+            true   // tombol X di header tetap bisa diklik: child yang clickable menerima sentuhannya lebih dulu
+        }
+
+        try {
+            wm.addView(dim, dimParams)
+            wm.addView(root, cardParams)
+        } catch (_: Exception) { return }
+
+        dim.alpha = 0f
+        dim.animate().alpha(1f).setDuration(220).start()
+        root.alpha = 0f; root.translationY = dp(32).toFloat(); root.scaleX = 0.92f; root.scaleY = 0.92f
+        root.animate().alpha(1f).translationY(0f).scaleX(1f).scaleY(1f)
+            .setDuration(320).setInterpolator(android.view.animation.OvershootInterpolator(1.4f)).start()
+    }
+
+    private fun settingLabel(text: String, accent: Int, pal: Ui.Palette): LinearLayout {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(-1, -2).also { it.bottomMargin = dp(2) }
+        }
+        row.addView(View(this).apply {
+            background = Ui.grad(intArrayOf(accent, pal.accent2),
+                GradientDrawable.Orientation.TOP_BOTTOM, dp(2).toFloat())
+            layoutParams = LinearLayout.LayoutParams(dp(3), dp(12)).also { it.marginEnd = dp(10) }
+        })
+        row.addView(TextView(this).apply {
+            this.text = text; textSize = 10f
+            setTextColor(Ui.alpha(pal.text, 145))
+            typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
+            letterSpacing = .20f
+        })
+        return row
+    }
+
+    private fun sectionLabel(text: String, accent: Int) = TextView(this).apply {
+        this.text = text; textSize = 10f
+        setTextColor(Color.argb(160, Color.red(accent), Color.green(accent), Color.blue(accent)))
+        typeface = android.graphics.Typeface.DEFAULT_BOLD; letterSpacing = .16f
+        setPadding(0, 0, 0, dp(2))
+    }
+
+    private fun rebuildMenu() {
+        val old = panel
+        try { old?.let { wm.removeView(it) } } catch (_: Exception) {}
+        val type = if (Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+            else WindowManager.LayoutParams.TYPE_PHONE
+        buildMenu(type)
+        bubble?.applyPalette(currentPal())
+    }
+
+    private fun menuBackground(): Int = currentPal().bg
+    private fun menuButtonBackground(): Int = currentPal().surface
+    private fun currentAccent(): Int = currentPal().accent
+
+    private var scanningOverlay: android.view.View? = null
+
+    // ── Quiz Solver state ─────────────────────────────────────────────
+    data class QuizEntry(val question: String, val answer: String, val timestamp: Long = System.currentTimeMillis())
+    private val quizHistory = mutableListOf<QuizEntry>()
+
+    // ── Auto Scan History ────────────────────────────────────────────
+    data class ScanHistoryEntry(
+        val timestamp: Long = System.currentTimeMillis(),
+        val pages: Int,
+        val recordCount: Int,
+        val total: String,
+        val summary: String   // resultSummary() snapshot
+    )
+    private val scanHistory = mutableListOf<ScanHistoryEntry>()
+
+    private fun showScanningOverlay() {
+        val accent = currentAccent()
+        val bgColor = menuBackground()
+        val type = if (Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                   else WindowManager.LayoutParams.TYPE_PHONE
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(dp(24), dp(20), dp(24), dp(20))
+            background = GradientDrawable().apply {
+                setColor(bgColor)
+                cornerRadius = dp(18).toFloat()
+                setStroke(dp(2), accent)
+            }
+        }
+
+        // Icon animasi berputar
+        val spinIcon = TextView(this).apply {
+            text = "◈"
+            textSize = 36f
+            gravity = Gravity.CENTER
+            setTextColor(accent)
+            setShadowLayer(dp(14).toFloat(), 0f, 0f, accent)
+            layoutParams = LinearLayout.LayoutParams(-2, -2).also {
+                it.gravity = Gravity.CENTER_HORIZONTAL
+                it.bottomMargin = dp(12)
+            }
+        }
+        root.addView(spinIcon)
+
+        // Animasi putar icon
+        val spinAnim = ValueAnimator.ofFloat(0f, 360f).apply {
+            duration = 1200L
+            repeatCount = ValueAnimator.INFINITE
+            interpolator = android.view.animation.LinearInterpolator()
+            addUpdateListener { spinIcon.rotation = it.animatedValue as Float }
+            start()
+        }
+
+        // Teks "SEDANG SCAN"
+        root.addView(TextView(this).apply {
+            text = "SEDANG SCAN"
+            textSize = 16f
+            gravity = Gravity.CENTER
+            setTextColor(accent)
+            typeface = android.graphics.Typeface.create("monospace", android.graphics.Typeface.BOLD)
+            setShadowLayer(dp(6).toFloat(), 0f, 0f, accent)
+            letterSpacing = .10f
+            layoutParams = LinearLayout.LayoutParams(-1, -2).also { it.bottomMargin = dp(4) }
+        })
+
+        // Subtitle animasi dot
+        val dotLabel = TextView(this).apply {
+            text = "Memproses halaman..."
+            textSize = 10f
+            gravity = Gravity.CENTER
+            setTextColor(Color.argb(150, Color.red(accent), Color.green(accent), Color.blue(accent)))
+            typeface = android.graphics.Typeface.create("monospace", android.graphics.Typeface.NORMAL)
+            letterSpacing = .08f
+            layoutParams = LinearLayout.LayoutParams(-1, -2).also { it.bottomMargin = dp(14) }
+        }
+        root.addView(dotLabel)
+
+        // Animasi teks dot berkedip
+        var dotCount = 0
+        val dotAnim = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 600L
+            repeatCount = ValueAnimator.INFINITE
+            addUpdateListener {
+                if (it.animatedFraction >= 0.99f) {
+                    dotCount = (dotCount + 1) % 4
+                    dotLabel.text = "Memproses halaman" + ".".repeat(dotCount)
+                }
+            }
+            start()
+        }
+
+        // Progress bar tipis bergerak
+        // Catatan performa: lebar bar digerakkan via scaleX (transform GPU, murah),
+        // BUKAN lewat ubah LayoutParams+requestLayout tiap frame (penyebab lag/nge-lag
+        // yang sebelumnya terjadi di sini — requestLayout dipanggil puluhan kali/detik).
+        val progressBar = android.view.View(this).apply {
+            background = GradientDrawable().apply {
+                setColor(accent)
+                cornerRadius = dp(4).toFloat()
+            }
+            layoutParams = FrameLayout.LayoutParams(-1, dp(4))
+            pivotX = 0f
+            scaleX = 0.08f
+        }
+        val progressWrap = android.widget.FrameLayout(this).apply {
+            background = GradientDrawable().apply {
+                setColor(Color.argb(30, Color.red(accent), Color.green(accent), Color.blue(accent)))
+                cornerRadius = dp(4).toFloat()
+            }
+            layoutParams = LinearLayout.LayoutParams(-1, dp(4))
+            addView(progressBar)
+        }
+        // Laser beam view
+        val laserBeam = android.view.View(this).apply {
+            background = GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT,
+                intArrayOf(Color.TRANSPARENT,
+                    Color.argb(220, Color.red(accent), Color.green(accent), Color.blue(accent)),
+                    Color.TRANSPARENT)
+            )
+            layoutParams = LinearLayout.LayoutParams(-1, dp(2)).also { it.bottomMargin = dp(6); it.topMargin = dp(8) }
+        }
+        root.addView(laserBeam)
+        val laserAnim = ValueAnimator.ofFloat(-1f, 1f).apply {
+            duration = 800L
+            repeatCount = ValueAnimator.INFINITE
+            repeatMode = ValueAnimator.REVERSE
+            interpolator = android.view.animation.AccelerateDecelerateInterpolator()
+            addUpdateListener { laserBeam.translationX = (it.animatedValue as Float) * dp(80) }
+            start()
+        }
+        root.addView(progressWrap)
+
+        // Animasi progress bar maju mundur
+        val progAnim = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 1400L
+            repeatCount = ValueAnimator.INFINITE
+            repeatMode = ValueAnimator.REVERSE
+            interpolator = android.view.animation.AccelerateDecelerateInterpolator()
+            addUpdateListener { va ->
+                val frac = va.animatedValue as Float
+                progressBar.scaleX = frac.coerceAtLeast(0.08f)
+            }
+            start()
+        }
+
+        val params = WindowManager.LayoutParams(
+            dp(220), WindowManager.LayoutParams.WRAP_CONTENT, type,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply { gravity = Gravity.CENTER }
+
+
+        try { wm.addView(root, params) } catch (_: Exception) { return }
+
+        scanningOverlay = root
+
+        // Efek pop up bounce masuk
+        root.alpha = 0f
+        root.scaleX = 0.72f
+        root.scaleY = 0.72f
+        root.animate()
+            .alpha(1f).scaleX(1.06f).scaleY(1.06f)
+            .setDuration(180)
+            .setInterpolator(android.view.animation.DecelerateInterpolator(1.4f))
+            .withEndAction {
+                root.animate().scaleX(0.97f).scaleY(0.97f).setDuration(80)
+                    .withEndAction { root.animate().scaleX(1f).scaleY(1f).setDuration(60).start() }
+                    .start()
+            }.start()
+
+        // Simpan referensi SEMUA animator agar bisa dihentikan saat overlay ditutup
+        root.tag = arrayOf(spinAnim, dotAnim, progAnim, laserAnim)
+    }
+
+    private fun hideScanningOverlay() {
+        val root = scanningOverlay ?: return
+        scanningOverlay = null
+        // Hentikan semua animator
+        (root.tag as? Array<*>)?.forEach { (it as? ValueAnimator)?.cancel() }
+        handler.post {
+            root.animate()
+                .alpha(0f).scaleX(0.78f).scaleY(0.78f)
+                .setDuration(160)
+                .setInterpolator(android.view.animation.AccelerateInterpolator(1.4f))
+                .withEndAction { try { wm.removeView(root) } catch (_: Exception) {} }
+                .start()
+        }
+    }
+
+    private var notDetectedOverlay: View? = null
+
+    /**
+     * Popup "TIDAK TERDETEKSI" — muncul kalau OHQty tidak kebaca sama sekali setelah
+     * SEDANG SCAN selesai. Beda dari update() biasa (yang cuma ubah teks status kecil,
+     * gampang terlewat) — ini pop-up yang jelas kelihatan, auto-tutup sendiri, dan bisa
+     * di-tap untuk tutup lebih cepat. Getar gagal + bunyi dimainkan bareng munculnya.
+     */
+    private fun showNotDetectedPopup(reason: String) {
+        handler.post {
+            try { notDetectedOverlay?.let { wm.removeView(it) } } catch (_: Exception) {}
+            notDetectedOverlay = null
+
+            val accent = Color.rgb(255, 92, 92) // merah peringatan, beda dari accent tema biasa
+            val bgColor = menuBackground()
+            val type = if (Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                       else WindowManager.LayoutParams.TYPE_PHONE
+
+            val root = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                setPadding(dp(26), dp(22), dp(26), dp(22))
+                background = GradientDrawable().apply {
+                    setColor(bgColor)
+                    cornerRadius = dp(18).toFloat()
+                    setStroke(dp(2), accent)
+                }
+                isClickable = true; isFocusable = true
+            }
+
+            val warnIcon = TextView(this).apply {
+                text = "⚠"; textSize = 34f; gravity = Gravity.CENTER
+                setTextColor(accent)
+                setShadowLayer(dp(14).toFloat(), 0f, 0f, accent)
+                layoutParams = LinearLayout.LayoutParams(-2, -2).also {
+                    it.gravity = Gravity.CENTER_HORIZONTAL; it.bottomMargin = dp(10)
+                }
+            }
+            root.addView(warnIcon)
+
+            root.addView(TextView(this).apply {
+                text = "TIDAK TERDETEKSI"; textSize = 15f; gravity = Gravity.CENTER
+                setTextColor(accent)
+                typeface = android.graphics.Typeface.create("monospace", android.graphics.Typeface.BOLD)
+                setShadowLayer(dp(6).toFloat(), 0f, 0f, accent)
+                letterSpacing = .08f
+                layoutParams = LinearLayout.LayoutParams(-1, -2).also { it.bottomMargin = dp(6) }
+            })
+
+            root.addView(TextView(this).apply {
+                text = reason
+                textSize = 11f; gravity = Gravity.CENTER
+                setTextColor(Ui.alpha(currentPal().text, 200))
+                setLineSpacing(dp(2).toFloat(), 1.3f)
+                layoutParams = LinearLayout.LayoutParams(-1, -2).also { it.bottomMargin = dp(14) }
+            })
+
+            val okBtn = TextView(this).apply {
+                text = "OKE, MENGERTI"; textSize = 11.5f; gravity = Gravity.CENTER
+                letterSpacing = .08f
+                typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
+                setPadding(dp(18), dp(10), dp(18), dp(10))
+                setTextColor(Color.WHITE)
+                background = Ui.ripple(Ui.alpha(Color.WHITE, 50),
+                    Ui.grad(intArrayOf(accent, Color.rgb(200, 50, 60)), GradientDrawable.Orientation.LEFT_RIGHT, dp(12).toFloat()),
+                    dp(12).toFloat())
+                isClickable = true; isFocusable = true; pressable(0.93f)
+            }
+            root.addView(okBtn)
+
+            val params = WindowManager.LayoutParams(
+                dp(260), WindowManager.LayoutParams.WRAP_CONTENT, type,
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                    WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT
+            ).apply { gravity = Gravity.CENTER }
+
+            fun dismiss() {
+                if (notDetectedOverlay !== root) return
+                notDetectedOverlay = null
+                root.animate().alpha(0f).scaleX(0.82f).scaleY(0.82f).setDuration(160)
+                    .setInterpolator(android.view.animation.AccelerateInterpolator(1.4f))
+                    .withEndAction { try { wm.removeView(root) } catch (_: Exception) {} }.start()
+            }
+            okBtn.setOnClickListener { it.haptic(); dismiss() }
+            root.setOnClickListener { dismiss() }
+
+            try { wm.addView(root, params) } catch (_: Exception) { return@post }
+            notDetectedOverlay = root
+            hapticFail()
+
+            root.alpha = 0f; root.scaleX = 0.80f; root.scaleY = 0.80f
+            root.animate().alpha(1f).scaleX(1f).scaleY(1f)
+                .setDuration(220).setInterpolator(android.view.animation.OvershootInterpolator(1.4f)).start()
+
+            // Auto-tutup sendiri setelah beberapa detik kalau tidak di-tap
+            handler.postDelayed({ dismiss() }, 4500)
+        }
+    }
+
+    private fun autoScan() {
+        if (!captureActive && ScrollAccessibilityService.current == null) {
+            update("SCREEN CAPTURE BERHENTI • beri izin lalu tekan OTOMATIS lagi")
+            requestCaptureAgain()
+            return
+        }
+        if (!busy.compareAndSet(false, true)) {
+            update("SCAN SEDANG BERJALAN • tunggu sampai selesai")
+            return
+        }
+        stopScanRequested = false
+        // Panel hasil scan sebelumnya menutupi halaman; kalau dibiarkan, OCR ikut membaca panel itu.
+        dismissResultOverlay()
+        records.clear()
+        recordCounter = 0
+        pageFingerprints.clear()
+        pages = 0
+        lastPage = ""
+        handler.post { showScanningOverlay() }
+        scope.launch {
+            var unchangedCount = 0
+            var stoppedReason = "Batas pengaman 120 langkah tercapai"
+            var reachedEnd = false
+            try {
+                // Flush semua frame lama dari buffer ImageReader agar scan pertama
+                // tidak membaca layar sebelumnya (penyebab hasil scan pertama tidak akurat).
+                withContext(Dispatchers.IO) { flushStaleFrames() }
+                // Tunggu lebih lama untuk frame pertama agar layar benar-benar stabil.
+                delay(800)
+                withContext(Dispatchers.IO) { flushStaleFrames() }
+
+                while (pages < maxPages && !stopScanRequested) {
+                    // Tunggu frame setelah perpindahan layar agar tidak membaca frame lama.
+                    delay(400)
+                    var text = captureAndRead()
+                    // Pada halaman pertama, lakukan verifikasi ganda untuk memastikan
+                    // OCR membaca layar yang benar (bukan frame sisa dari layar sebelumnya).
+                    if (pages == 0 && (!text.isBlank() && containsQtyLabel(text))) {
+                        delay(500)
+                        val text2 = captureAndRead()
+                        // Pilih teks yang lebih panjang/lebih banyak data sebagai hasil terpercaya.
+                        if (text2.length > text.length && containsQtyLabel(text2)) text = text2
+                    }
+                    if (text.isBlank() || !containsQtyLabel(text)) {
+                        stoppedReason = "OHQty tidak terbaca pada tampilan ${pages + 1}"
+                        break
+                    }
+
+                    val fingerprint = normalize(text)
+                        .replace(Regex("(?i)record\\s+\\d+\\s+of\\s+\\d+"), "record")
+                    val added = parseQty(text)
+                    pages++
+                    update("AUTO SCAN • langkah $pages • ${records.size} record unik • +$added baru")
+
+                    if (fingerprint == lastPage) unchangedCount++ else unchangedCount = 0
+                    lastPage = fingerprint
+
+                    // Dua pembacaan berturut-turut yang identik menandakan scroll tidak
+                    // mengubah konten atau sudah mencapai bagian paling bawah.
+                    if (unchangedCount >= 2) {
+                        reachedEnd = true
+                        stoppedReason = "Akhir daftar terdeteksi (konten tidak berubah)"
+                        hapticSuccess()
+                        break
+                    }
+
+                    val service = ScrollAccessibilityService.current
+                    if (service == null) {
+                        stoppedReason = "Accessibility mati. Pengaturan > Aksesibilitas > OHQty Scanner: matikan lalu nyalakan lagi"
+                        handler.post {
+                            android.widget.Toast.makeText(this@ScannerService, "Accessibility OHQty Scanner mati. Nyalakan lagi lalu scan ulang.", android.widget.Toast.LENGTH_LONG).show()
+                            try {
+                                startActivity(Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                            } catch (_: Exception) {}
+                        }
+                        break
+                    }
+                    val requested = service.scrollForward()
+                    if (!requested) {
+                        reachedEnd = true
+                        stoppedReason = "Tidak ada area yang bisa di-scroll lagi"
+                        break
+                    }
+                    // Beri waktu pada browser/aplikasi untuk merender record berikutnya.
+                    delay(1600)
+                }
+
+                if (stopScanRequested) stoppedReason = "Dihentikan lewat perintah suara"
+                else if (pages >= maxPages) stoppedReason = "Batas pengaman $maxPages langkah tercapai"
+                if (records.isEmpty()) {
+                    update("AUTO GAGAL • 0 record terbaca. Pastikan halaman berisi OHQty dan izin aktif.")
+                    showNotDetectedPopup(
+                        "OHQty tidak kebaca di halaman ini.\n" +
+                        "Pastikan:\n" +
+                        "• Izin Accessibility & Screen Capture aktif\n" +
+                        "• Layar menampilkan daftar OHQty\n" +
+                        "• Arahkan ke halaman yang benar, lalu coba OTOMATIS lagi"
+                    )
+                } else {
+                    val state = if (reachedEnd || pages >= maxPages) "AUTO SELESAI" else "AUTO BERHENTI"
+                    update("$state • $pages langkah • ${records.size} record • TOTAL ${total()} • $stoppedReason")
+                    speakResult("Scan selesai. Total ${records.size} record. Jumlah ${total()}")
+                    // Simpan ke riwayat scan
+                    scanHistory.add(0, ScanHistoryEntry(
+                        pages = pages,
+                        recordCount = records.size,
+                        total = total(),
+                        summary = resultSummary()
+                    ))
+                    if (scanHistory.size > 30) scanHistory.removeAt(scanHistory.size - 1)
+                    showResults()
+                }
+            } catch (e: Exception) {
+                update("AUTO GAGAL • ${e.message ?: "terjadi kesalahan"}")
+            } finally {
+                hideScanningOverlay()
+                busy.set(false)
+            }
+        }
+    }
+
+    private suspend fun captureAndRead(): String {
+        // Dahulukan teks Accessibility: lebih akurat untuk tabel/list HTML di Chrome/WebView.
+        val accessible = ScrollAccessibilityService.current?.readActiveWindowText().orEmpty()
+        if (accessible.isNotBlank() && containsQtyLabel(accessible)) return accessible
+
+        // Fallback OCR. Flush frame lama dulu, lalu tunggu frame baru yang segar.
+        val bitmap: Bitmap = a11yScreenshot() ?: run {
+            val image = withContext(Dispatchers.IO) {
+                // Buang semua frame yang sudah ada di buffer (mungkin frame layar lama).
+                try {
+                    var stale = reader?.acquireLatestImage()
+                    while (stale != null) { stale.close(); stale = try { reader?.acquireLatestImage() } catch (_: Exception) { null } }
+                } catch (_: Exception) {}
+                // Tunggu frame baru dari layar saat ini.
+                var frame: android.media.Image? = null
+                repeat(12) {
+                    if (frame == null) {
+                        frame = try { reader?.acquireLatestImage() } catch (_: Exception) { null }
+                        if (frame == null) delay(200)
+                    }
+                }
+                frame
+            } ?: return accessible
+
+            try {
+                val plane = image.planes[0]
+                val buffer = plane.buffer
+                val pixelStride = plane.pixelStride
+                val rowPadding = plane.rowStride - pixelStride * image.width
+                val padded = Bitmap.createBitmap(
+                    image.width + rowPadding / pixelStride,
+                    image.height,
+                    Bitmap.Config.ARGB_8888
+                )
+                buffer.rewind()
+                padded.copyPixelsFromBuffer(buffer)
+                Bitmap.createBitmap(padded, 0, 0, image.width, image.height).also { padded.recycle() }
+            } finally {
+                image.close()
+            }
+        }
+        // Simpan screenshot terakhir untuk fitur chat foto
+        lastScreenshot?.recycle()
+        lastScreenshot = bitmap.copy(Bitmap.Config.ARGB_8888, false)
+
+        val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+        return try {
+            val ocr = autoCorrectOcr(recognizer.process(InputImage.fromBitmap(bitmap, 0)).await().text)
+            if (containsQtyLabel(ocr)) ocr else accessible.ifBlank { ocr }
+        } finally {
+            bitmap.recycle()
+            recognizer.close()
+        }
+    }
+
+    private fun autoCorrectOcr(text: String): String {
+        return text
+            .replace(Regex("(?i)OH\\s*Q[tv][yv]"), "OHQty")
+            .replace(Regex("(?i)\\b0wn[rn]\\b"), "Ownr")
+            .replace(Regex("(?i)\\bl[t1]em\\b"), "Item")
+            .replace(Regex("(?i)\\bl[o0]c\\b"), "Loc")
+            .replace(Regex("([0-9]+)[,.]([0-9]{3})[,.]([0-9]+)"), "$1.$3")
+            .replace(Regex("\\b[Ss]([0-9])\\b"), "5$1")
+            .replace(Regex("\\b[lI]([0-9])\\b"), "1$1")
+    }
+
+    private fun playBeep(success: Boolean) {
+        if (!soundEnabled) return
+        try {
+            val toneGen = android.media.ToneGenerator(
+                android.media.AudioManager.STREAM_NOTIFICATION, 80)
+            if (success) {
+                toneGen.startTone(android.media.ToneGenerator.TONE_PROP_BEEP, 150)
+            } else {
+                toneGen.startTone(android.media.ToneGenerator.TONE_PROP_NACK, 300)
+            }
+            handler.postDelayed({ toneGen.release() }, 500)
+        } catch (_: Exception) {}
+    }
+
+    private fun containsQtyLabel(text: String) =
+        Regex("(?i)OH\\s*Q(?:ty|t[yv])").containsMatchIn(text)
+
+    private fun parseQty(text: String): Int {
+        val normalized = text.replace('\r', '\n')
+            .replace(Regex("[\\t ]+"), " ")
+            .replace(Regex("\\n{2,}"), "\n")
+            .trim()
+        if (normalized.isBlank()) return 0
+
+        // ── DEDUP LEVEL HALAMAN ──────────────────────────────────────────────────
+        // Fingerprint = hash dari seluruh teks halaman ini (strip angka "Record X of Y"
+        // agar nomor record tidak mempengaruhi fingerprint saat konten sama).
+        val pageText = normalized.replace(Regex("(?i)record\\s+\\d+\\s+of\\s+\\d+"), "record")
+        val fingerprint = pageText.hashCode().toString()
+        if (!pageFingerprints.add(fingerprint)) return 0  // halaman ini sudah pernah diproses
+
+        // ── PARSE BARIS ──────────────────────────────────────────────────────────
+        // Setiap blok Ownr = 1 baris nyata. Tidak ada dedup antar-baris dalam halaman.
+        // CloudSuite bisa punya baris identik (Avail+OHQty sama) = memang data berbeda.
+        val ownerRegex = Regex("(?i)\\bownr\\s*[:=]?\\s*([a-z0-9._-]+)")
+        val itemRegex  = Regex("(?i)\\bitem\\s*[:=]?\\s*([a-z0-9][a-z0-9._/:-]*)")
+        val locRegex   = Regex("(?i)\\bloc\\s*[:=]?\\s*([a-z0-9._-]+)")
+        val ohqtyRegex = Regex("(?i)OH\\s*Q(?:ty|t[yv])\\s*[:=]?\\s*([0-9]+(?:[.,][0-9]+)?)")
+
+        val blocks = normalized.split(Regex("(?i)(?=\\bownr\\b)")).filter { it.isNotBlank() }
+
+        var added = 0
+        for (block in blocks) {
+            val owner = ownerRegex.find(block)?.groupValues?.get(1)?.uppercase(Locale.US) ?: continue
+            val item  = itemRegex.find(block)?.groupValues?.get(1)?.trim()?.uppercase(Locale.US) ?: continue
+            val locs = locRegex.findAll(block).map { it.range.first to it.groupValues[1].uppercase(Locale.US) }.toList()
+            fun locFor(pos: Int): String =
+                (locs.lastOrNull { it.first <= pos } ?: locs.firstOrNull())?.second.orEmpty()
+
+            // Satu blok bisa memuat beberapa pasang Avail/OHQty (beberapa lot) → ambil SEMUA.
+            val matches = ohqtyRegex.findAll(block).toList()
+            if (matches.isNotEmpty()) {
+                for (m in matches) {
+                    val qty = m.groupValues[1].replace(',', '.').toDoubleOrNull() ?: continue
+                    records["${recordCounter++}"] = ScannedRecord(item, qty, locFor(m.range.first))
+                    added++
+                }
+                continue
+            }
+            // Fallback: OHQty ada di 4 baris sebelum blok
+            val blockStart = normalized.indexOf(block)
+            if (blockStart <= 0) continue
+            val recentLines = normalized.substring(0, blockStart).lines().takeLast(4).joinToString("\n")
+            val qty = ohqtyRegex.find(recentLines)?.groupValues?.get(1)
+                ?.replace(',', '.')?.toDoubleOrNull() ?: continue
+            records["${recordCounter++}"] = ScannedRecord(item, qty, locs.firstOrNull()?.second.orEmpty())
+            added++
+        }
+        return added
+    }
+    private fun normalize(text: String) = text.lowercase(Locale.US).replace(Regex("\\s+"), " ").trim()
+
+    private fun sha256(input: String): String {
+        return try {
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+            val hash = digest.digest(input.toByteArray(Charsets.UTF_8))
+            hash.joinToString("") { b -> "%02x".format(b) }
+        } catch (_: Exception) {
+            "${input.hashCode()}_${input.length}"
+        }
+    }
+
+    private fun flushStaleFrames() {
+        try {
+            var img = reader?.acquireLatestImage()
+            while (img != null) { img.close(); img = reader?.acquireLatestImage() }
+        } catch (_: Exception) {}
+    }
+    private fun total() = String.format(Locale.US, "%.1f", records.values.sumOf { it.qty })
+    private fun itemTotals(): Map<String, Double> = records.values
+        .groupBy { it.item }
+        .mapValues { (_, rows) -> rows.sumOf { it.qty } }
+    private fun resultSummary(): String {
+        // Per item + lokasi: "ITEM @ LOC = qty" (tanpa lokasi → "ITEM = qty")
+        val lines = records.values
+            .groupBy { it.item to it.loc }
+            .toSortedMap(compareBy({ it.first }, { it.second }))
+            .map { (key, rows) ->
+                val name = if (key.second.isBlank()) key.first else "${key.first} @ ${key.second}"
+                "$name = ${String.format(Locale.US, "%.1f", rows.sumOf { it.qty })}"
+            }
+        return (lines + "TOTAL KESELURUHAN = ${total()}").joinToString("\n")
+    }
+    private fun showResults() {
+        val summary = resultSummary()
+        handler.post {
+            showResultOverlay(summary)
+        }
+    }
+
+    private var resultOverlay: View? = null
+
+    private fun dismissResultOverlay() {
+        val v = resultOverlay ?: return
+        resultOverlay = null
+        try { wm.removeView(v) } catch (_: Exception) {}
+    }
+
+    private fun showResultOverlay(summary: String) {
+        dismissResultOverlay()
+        val type = if (Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                   else WindowManager.LayoutParams.TYPE_PHONE
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+            background = rounded(menuBackground(), currentAccent(), 2)
+        }
+
+        // ── Header Opsi A: icon box kiri + teks vertikal kanan ──────────
+        val accent = currentAccent()
+        val bgColor = menuBackground()
+        val iconBox = TextView(this).apply {
+            text = "◈"
+            textSize = 20f
+            gravity = Gravity.CENTER
+            setTextColor(accent)
+            setShadowLayer(dp(10).toFloat(), 0f, 0f, accent)
+            background = GradientDrawable().apply {
+                setColor(Color.argb(40, Color.red(accent), Color.green(accent), Color.blue(accent)))
+                setStroke(dp(1), Color.argb(80, Color.red(accent), Color.green(accent), Color.blue(accent)))
+                // border hanya sisi kanan (efek separator)
+            }
+            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
+        }
+        val textCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), 0, 0, 0)
+            layoutParams = LinearLayout.LayoutParams(0, dp(48), 1f)
+        }
+        textCol.addView(GlitchTextView(this).apply {
+            text = "HASIL SCAN • PER ITEM"
+            textSize = 13.5f
+            setTextColor(accent)
+            typeface = android.graphics.Typeface.create("monospace", android.graphics.Typeface.BOLD)
+            setShadowLayer(dp(6).toFloat(), 0f, 0f, accent)
+            letterSpacing = .04f
+        })
+        textCol.addView(TextView(this).apply {
+            text = "SCANER AI  ·  IQ02 INQUIRY RESULT"
+            textSize = 9f
+            setTextColor(Color.argb(120, Color.red(accent), Color.green(accent), Color.blue(accent)))
+            letterSpacing = .10f
+            setPadding(0, dp(3), 0, 0)
+        })
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(
+                    Color.argb(0xFF,
+                        (Color.red(bgColor) * 1.6f).toInt().coerceAtMost(255),
+                        (Color.green(bgColor) * 1.6f).toInt().coerceAtMost(255),
+                        (Color.blue(bgColor) * 1.6f).toInt().coerceAtMost(255)),
+                    bgColor
+                )
+            ).also {
+                it.cornerRadii = floatArrayOf(
+                    dp(11).toFloat(), dp(11).toFloat(),
+                    dp(11).toFloat(), dp(11).toFloat(),
+                    0f, 0f, 0f, 0f
+                )
+            }
+            layoutParams = LinearLayout.LayoutParams(-1, -2)
+        }
+        headerRow.addView(iconBox)
+        headerRow.addView(textCol)
+        container.addView(headerRow)
+
+        // Garis pemisah tipis di bawah header
+        container.addView(android.view.View(this).apply {
+            background = GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT,
+                intArrayOf(accent, Color.argb(60, Color.red(accent), Color.green(accent), Color.blue(accent)), Color.TRANSPARENT)
+            )
+            layoutParams = LinearLayout.LayoutParams(-1, dp(1)).also { it.bottomMargin = dp(10) }
+        })
+
+        // ── Parse summary jadi baris item + total ───────────────────
+        val lines = summary.trim().split("\n")
+        val itemLines = lines.filter { !it.contains("TOTAL KESELURUHAN", ignoreCase = true) }
+        val totalLine = lines.firstOrNull { it.contains("TOTAL KESELURUHAN", ignoreCase = true) }
+
+        // Label section
+        val sectionLabel = TextView(this).apply {
+            text = "RINCIAN PER ITEM"
+            textSize = 9f
+            setTextColor(Color.argb(140, Color.red(accent), Color.green(accent), Color.blue(accent)))
+            typeface = android.graphics.Typeface.create("monospace", android.graphics.Typeface.BOLD)
+            letterSpacing = .18f
+            layoutParams = LinearLayout.LayoutParams(-1, -2).also { it.bottomMargin = dp(6) }
+        }
+
+        // Item list di dalam ScrollView
+        val itemListLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        for (line in itemLines) {
+            if (line.isBlank()) continue
+            val parts = line.trim().split("=")
+            val itemName = parts.getOrNull(0)?.trim() ?: continue
+            val itemQty = parts.getOrNull(1)?.trim() ?: ""
+
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+                background = GradientDrawable().apply {
+                    setColor(Color.argb(30, Color.red(accent), Color.green(accent), Color.blue(accent)))
+                    cornerRadius = dp(8).toFloat()
+                    setStroke(dp(1), Color.argb(45, Color.red(accent), Color.green(accent), Color.blue(accent)))
+                }
+                layoutParams = LinearLayout.LayoutParams(-1, -2).also { it.bottomMargin = dp(5) }
+            }
+            // Dot indikator
+            row.addView(android.view.View(this).apply {
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(accent)
+                }
+                layoutParams = LinearLayout.LayoutParams(dp(6), dp(6)).also {
+                    it.marginEnd = dp(10)
+                    it.gravity = Gravity.CENTER_VERTICAL
+                }
+            })
+            // Nama item
+            row.addView(TextView(this).apply {
+                text = itemName
+                textSize = 12f
+                setTextColor(Color.rgb(180, 220, 194))
+                typeface = android.graphics.Typeface.create("monospace", android.graphics.Typeface.NORMAL)
+                layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+            })
+            // Tanda =
+            row.addView(TextView(this).apply {
+                text = "="
+                textSize = 11f
+                setTextColor(Color.argb(80, Color.red(accent), Color.green(accent), Color.blue(accent)))
+                setPadding(dp(6), 0, dp(6), 0)
+            })
+            // Qty
+            row.addView(TextView(this).apply {
+                text = itemQty
+                textSize = 13f
+                setTextColor(accent)
+                typeface = android.graphics.Typeface.create("monospace", android.graphics.Typeface.BOLD)
+                setShadowLayer(dp(4).toFloat(), 0f, 0f, accent)
+                gravity = Gravity.END
+            })
+            itemListLayout.addView(row)
+        }
+
+        val scroll = android.widget.ScrollView(this).apply {
+            addView(itemListLayout)
+        }
+
+        container.addView(sectionLabel)
+        container.addView(scroll, LinearLayout.LayoutParams(-1, dp(220)))
+
+        // ── Total box ────────────────────────────────────────────────
+        if (totalLine != null) {
+            val totalQty = totalLine.split("=").getOrNull(1)?.trim() ?: ""
+            container.addView(android.view.View(this).apply {
+                background = GradientDrawable(
+                    GradientDrawable.Orientation.LEFT_RIGHT,
+                    intArrayOf(Color.TRANSPARENT,
+                        Color.argb(60, Color.red(accent), Color.green(accent), Color.blue(accent)),
+                        Color.TRANSPARENT)
+                )
+                layoutParams = LinearLayout.LayoutParams(-1, dp(1)).also {
+                    it.topMargin = dp(8); it.bottomMargin = dp(8)
+                }
+            })
+            val totalBox = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(14), dp(12), dp(14), dp(12))
+                background = GradientDrawable().apply {
+                    setColor(Color.argb(50, Color.red(accent), Color.green(accent), Color.blue(accent)))
+                    cornerRadius = dp(10).toFloat()
+                    setStroke(dp(1), Color.argb(100, Color.red(accent), Color.green(accent), Color.blue(accent)))
+                }
+                layoutParams = LinearLayout.LayoutParams(-1, -2).also { it.bottomMargin = dp(10) }
+            }
+            totalBox.addView(LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+                addView(TextView(this@ScannerService).apply {
+                    text = "TOTAL KESELURUHAN"
+                    textSize = 9f
+                    setTextColor(Color.argb(160, Color.red(accent), Color.green(accent), Color.blue(accent)))
+                    typeface = android.graphics.Typeface.create("monospace", android.graphics.Typeface.BOLD)
+                    letterSpacing = .12f
+                })
+                addView(TextView(this@ScannerService).apply {
+                    text = totalQty
+                    textSize = 24f
+                    setTextColor(accent)
+                    typeface = android.graphics.Typeface.create("monospace", android.graphics.Typeface.BOLD)
+                    setShadowLayer(dp(10).toFloat(), 0f, 0f, accent)
+                })
+            })
+            totalBox.addView(TextView(this).apply {
+                text = "◈"
+                textSize = 28f
+                setTextColor(Color.argb(60, Color.red(accent), Color.green(accent), Color.blue(accent)))
+                setShadowLayer(dp(6).toFloat(), 0f, 0f, accent)
+            })
+            container.addView(totalBox)
+        }
+
+        // ── Tombol TUTUP ──────────────────────────────────────────────
+        val resultParams = WindowManager.LayoutParams(
+            dp(310), WindowManager.LayoutParams.WRAP_CONTENT, type,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply { gravity = Gravity.CENTER }
+
+        try { wm.addView(container, resultParams); resultOverlay = container } catch (_: Exception) { return }
+
+        container.addView(menuButton("✕", "TUTUP HASIL", "", currentAccent()) {
+            container.animate().alpha(0f).scaleX(0.88f).scaleY(0.88f).setDuration(160)
+                .setInterpolator(android.view.animation.AccelerateInterpolator(1.4f))
+                .withEndAction {
+                    try { wm.removeView(container) } catch (_: Exception) {}
+                    if (resultOverlay === container) resultOverlay = null
+                }.start()
+        })
+
+        // Drag header
+        var dxR = 0f; var dyR = 0f; var sxR = 0; var syR = 0
+        headerRow.setOnTouchListener { _, e ->
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> { dxR = e.rawX; dyR = e.rawY; sxR = resultParams.x; syR = resultParams.y }
+                MotionEvent.ACTION_MOVE -> {
+                    resultParams.x = sxR + (e.rawX - dxR).toInt()
+                    resultParams.y = syR + (e.rawY - dyR).toInt()
+                    try { wm.updateViewLayout(container, resultParams) } catch (_: Exception) {}
+                }
+            }
+            true
+        }
+
+        // Pop-in animation
+        container.alpha = 0f; container.scaleX = 0.84f; container.scaleY = 0.84f
+        container.animate().alpha(1f).scaleX(1f).scaleY(1f)
+            .setDuration(260).setInterpolator(android.view.animation.OvershootInterpolator(1.4f)).start()
+    }
+    // ══════════════════════════════════════════════════════════════════
+    //  CHAT AI — floating window chat dengan AI (multi-provider)
+    // ══════════════════════════════════════════════════════════════════
+    // ══════════════════════════════════════════════════════════════════
+    //  SCAN MOTIF — database motif OFFLINE (tanpa AI/internet sama sekali).
+    //  Tiap motif = nama/kode + foto referensi. Scan baru dicocokkan ke
+    //  database ini lewat perceptual hash (MotifStore), bukan dikirim ke AI.
+    // ══════════════════════════════════════════════════════════════════
+
+    // ── Dialog bertema (menggantikan AlertDialog sistem polos) ──────────
+    //  Kartu kaca gelap + aksen warna tema aktif, selaras dengan panel
+    //  Scan Motif / Chat AI / menu utama — bukan dialog abu-abu bawaan OS.
+
+    private data class DialogAction(
+        val label: String,
+        val style: Int = 0,          // 0 = ghost, 1 = filled (accent), 2 = danger
+        val action: () -> Unit = {}
+    )
+
+    /** Primitif dasar: kartu overlay terpusat dengan judul+ikon, pesan opsional, body opsional, tombol di bawah. */
+    private fun themedDialogWindow(
+        title: String,
+        icon: IconView.Icon = IconView.Icon.SPARKLE,
+        message: String? = null,
+        widthDp: Int = 300,
+        focusable: Boolean = false,
+        actions: List<DialogAction> = emptyList(),
+        body: ((dismiss: (( () -> Unit)?) -> Unit) -> View)? = null
+    ) {
+        val pal = currentPal()
+        val accent = pal.accent
+        val type = if (Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                   else WindowManager.LayoutParams.TYPE_PHONE
+
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(18), dp(18), dp(14))
+            background = Ui.grad(
+                intArrayOf(Ui.alpha(Ui.mix(pal.bg, pal.surfaceHi, 0.65f), 250), Ui.alpha(pal.bgDeep, 253)),
+                GradientDrawable.Orientation.TOP_BOTTOM, dp(20).toFloat(),
+                Ui.alpha(accent, 90), dp(1)
+            )
+        }
+
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val iconBox = FrameLayout(this).apply { background = Ui.rect(Ui.alpha(accent, 32), dp(11).toFloat()) }
+        iconBox.addView(IconView(this, icon, accent), FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER))
+        headerRow.addView(iconBox, LinearLayout.LayoutParams(dp(34), dp(34)))
+        headerRow.addView(TextView(this).apply {
+            text = title; textSize = 14.5f
+            setTextColor(pal.text)
+            typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
+            setLineSpacing(0f, 1.15f)
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f).also { it.marginStart = dp(12) }
+        })
+        card.addView(headerRow)
+
+        if (message != null) {
+            card.addView(TextView(this).apply {
+                text = message; textSize = 12.5f
+                setTextColor(Ui.alpha(pal.text, 195))
+                setLineSpacing(dp(2).toFloat(), 1f)
+                setPadding(0, dp(14), 0, 0)
+            })
+        }
+
+        val params = WindowManager.LayoutParams(
+            dp(widthDp), WindowManager.LayoutParams.WRAP_CONTENT, type,
+            (if (focusable) 0 else WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply { gravity = Gravity.CENTER }
+
+        val dismiss: (( () -> Unit)?) -> Unit = { then ->
+            card.animate().alpha(0f).scaleX(0.9f).scaleY(0.9f).setDuration(150)
+                .setInterpolator(android.view.animation.AccelerateInterpolator(1.4f))
+                .withEndAction {
+                    try { wm.removeView(card) } catch (_: Exception) {}
+                    then?.invoke()
+                }.start()
+        }
+
+        if (body != null) {
+            card.addView(body(dismiss), LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(14) })
+        }
+
+        if (actions.isNotEmpty()) {
+            card.addView(View(this).apply {
+                background = Ui.grad(
+                    intArrayOf(Color.TRANSPARENT, Ui.alpha(accent, 90), Color.TRANSPARENT),
+                    GradientDrawable.Orientation.LEFT_RIGHT, 0f
+                )
+            }, LinearLayout.LayoutParams(-1, dp(1)).also { it.topMargin = dp(16); it.bottomMargin = dp(12) })
+
+            val btnRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL or Gravity.END
+            }
+            actions.forEachIndexed { i, act ->
+                val col = if (act.style == 2) Color.rgb(255, 92, 110) else accent
+                val b = TextView(this).apply {
+                    text = act.label; textSize = 12.5f; gravity = Gravity.CENTER
+                    letterSpacing = .05f
+                    typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
+                    setPadding(dp(16), dp(10), dp(16), dp(10))
+                    isClickable = true; isFocusable = true
+                    when (act.style) {
+                        1 -> {
+                            setTextColor(pal.onAccent)
+                            background = Ui.ripple(Ui.alpha(pal.onAccent, 55),
+                                Ui.grad(intArrayOf(col, pal.accent2), GradientDrawable.Orientation.LEFT_RIGHT, dp(12).toFloat()),
+                                dp(12).toFloat())
+                        }
+                        2 -> {
+                            setTextColor(col)
+                            background = Ui.ripple(Ui.alpha(col, 55),
+                                Ui.rect(Ui.alpha(col, 22), dp(12).toFloat(), Ui.alpha(col, 70), dp(1)),
+                                dp(12).toFloat())
+                        }
+                        else -> {
+                            setTextColor(Ui.alpha(pal.text, 185))
+                            background = Ui.ripple(Ui.alpha(pal.text, 40),
+                                Ui.rect(Ui.alpha(pal.text, 12), dp(12).toFloat(), Ui.alpha(pal.text, 25), dp(1)),
+                                dp(12).toFloat())
+                        }
+                    }
+                    pressable(0.95f)
+                    setOnClickListener { it.haptic(); dismiss { act.action() } }
+                }
+                btnRow.addView(b, LinearLayout.LayoutParams(-2, -2).also { if (i > 0) it.marginStart = dp(8) })
+            }
+            card.addView(btnRow, LinearLayout.LayoutParams(-1, -2).also {
+                it.gravity = Gravity.END
+            })
+        }
+
+        try { wm.addView(card, params) } catch (_: Exception) { return }
+        card.alpha = 0f; card.scaleX = 0.9f; card.scaleY = 0.9f
+        card.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(220)
+            .setInterpolator(android.view.animation.OvershootInterpolator(1.3f)).start()
+    }
+
+    /** Info sederhana: judul + pesan + satu tombol. */
+    private fun showThemedInfo(
+        title: String, message: String, icon: IconView.Icon = IconView.Icon.SPARKLE, okLabel: String = "OK"
+    ) {
+        themedDialogWindow(title = title, icon = icon, message = message,
+            actions = listOf(DialogAction(okLabel, style = 1)))
+    }
+
+    /** Konfirmasi dua pilihan (mis. hapus data dari database). */
+    private fun showThemedConfirm(
+        title: String, message: String, icon: IconView.Icon = IconView.Icon.SPARKLE,
+        confirmLabel: String, danger: Boolean = false, cancelLabel: String = "Batal", onConfirm: () -> Unit
+    ) {
+        themedDialogWindow(title = title, icon = icon, message = message,
+            actions = listOf(
+                DialogAction(cancelLabel, style = 0),
+                DialogAction(confirmLabel, style = if (danger) 2 else 1, action = onConfirm)
+            ))
+    }
+
+    /** Daftar pilihan singkat (mis. Kamera / Galeri) — tap opsi langsung menutup & menjalankan aksinya. */
+    private fun showThemedChoice(
+        title: String, icon: IconView.Icon = IconView.Icon.SPARKLE,
+        options: List<Pair<String, () -> Unit>>, cancelLabel: String = "Batal"
+    ) {
+        themedDialogWindow(
+            title = title, icon = icon,
+            actions = listOf(DialogAction(cancelLabel, style = 0)),
+            body = { dismiss ->
+                val pal = currentPal()
+                LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    options.forEachIndexed { idx, (label, action) ->
+                        val row = LinearLayout(this@ScannerService).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            gravity = Gravity.CENTER_VERTICAL
+                            setPadding(dp(14), dp(13), dp(14), dp(13))
+                            isClickable = true; isFocusable = true
+                            background = Ui.ripple(
+                                Ui.alpha(pal.accent, 55),
+                                Ui.rect(Ui.alpha(pal.surfaceHi, 180), dp(12).toFloat(), Ui.alpha(pal.accent, 40), dp(1)),
+                                dp(12).toFloat()
+                            )
+                            layoutParams = LinearLayout.LayoutParams(-1, -2).also { if (idx > 0) it.topMargin = dp(8) }
+                            pressable(0.96f)
+                            setOnClickListener { it.haptic(); dismiss { action() } }
+                        }
+                        row.addView(TextView(this@ScannerService).apply {
+                            text = label; textSize = 13f
+                            setTextColor(pal.text)
+                            typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
+                        })
+                        addView(row)
+                    }
+                }
+            }
+        )
+    }
+
+    /** Input satu baris teks (mis. nama/kode motif) — field dibuat fokusable, jendela ikut fokusable biar keyboard muncul. */
+    private fun showThemedInput(
+        title: String, hint: String, icon: IconView.Icon = IconView.Icon.SPARKLE,
+        confirmLabel: String = "Simpan", cancelLabel: String = "Batal", onConfirm: (String) -> Unit
+    ) {
+        lateinit var input: EditText
+        themedDialogWindow(
+            title = title, icon = icon, focusable = true,
+            body = { _ ->
+                val pal = currentPal()
+                val hintText = hint
+                input = EditText(this).apply {
+                    this.hint = hintText
+                    setTextColor(pal.text)
+                    setHintTextColor(Ui.alpha(pal.text, 110))
+                    setPadding(dp(14), dp(12), dp(14), dp(12))
+                    textSize = 13.5f
+                    background = Ui.rect(Ui.alpha(pal.surfaceHi, 200), dp(12).toFloat(), Ui.alpha(pal.accent, 90), dp(1))
+                    setSingleLine(true)
+                    imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_DONE
+                }
+                input.requestFocus()
+                input
+            },
+            actions = listOf(
+                DialogAction(cancelLabel, style = 0),
+                DialogAction(confirmLabel, style = 1, action = { onConfirm(input.text.toString()) })
+            )
+        )
+    }
+
+    /**
+     * Panel utama fitur Scan Motif — didesain match dengan tema app (gradient,
+     * warna accent, tipografi) seperti panel Kalkulator/Chat AI, bukan dialog
+     * sistem polos.
+     */
+    private fun showMotifPanel() {
+        // BUG FIX: tanpa guard ini, tap ganda (atau tap cepat di tile "SCAN MOTIF" selagi
+        // menu lagi animasi hilang) bikin fungsi ini kepanggil 2x berturut-turut di main
+        // thread SEBELUM window pertama sempat ke-assign ke motifPanelRoot dibaca ulang —
+        // hasilnya 2 panel overlay numpuk ke-add ke WindowManager, tapi motifPanelRoot cuma
+        // nyimpen yang KEDUA. Panel pertama jadi "nyangkut" di layar (nutupin UI lain) dan
+        // gak bisa ditutup lewat tombol X/back manapun karena referensinya udah ketimpa.
+        if (motifPanelRoot != null) return
+        scope.launch(Dispatchers.IO) { MotifStore.syncFromServer(this@ScannerService) } // refresh dari server, non-blocking
+        val pal = currentPal()
+        val accent = pal.accent
+        val type = if (Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                   else WindowManager.LayoutParams.TYPE_PHONE
+        val baseW = menuBaseWidth()
+        val count = MotifStore.loadAll(this).size
+
+        val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+        // ── Header ──────────────────────────────────────────────────
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(12), dp(14), dp(10))
+            background = Ui.grad(
+                intArrayOf(Ui.alpha(pal.surfaceHi, 240), Ui.alpha(pal.surface, 230)),
+                GradientDrawable.Orientation.TOP_BOTTOM, dp(22).toFloat()
+            )
+        }
+        val iconBox = FrameLayout(this).apply {
+            background = Ui.rect(Ui.alpha(accent, 32), dp(12).toFloat())
+        }
+        iconBox.addView(IconView(this, IconView.Icon.CAPTURE, accent),
+            FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER))
+        header.addView(iconBox, LinearLayout.LayoutParams(dp(36), dp(36)))
+        val titleCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f).also { it.marginStart = dp(10) }
+        }
+        titleCol.addView(TextView(this).apply {
+            text = "SCAN MOTIF"; textSize = 14f
+            setTextColor(pal.text)
+            typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
+            letterSpacing = .06f
+        })
+        val syncErr = MotifStore.lastSyncError(this)
+        titleCol.addView(TextView(this).apply {
+            text = if (syncErr != null) "⚠ SERVER BERMASALAH · $count MOTIF LOKAL" else "ONLINE + OFFLINE · $count MOTIF"
+            textSize = 9f
+            setTextColor(if (syncErr != null) Color.rgb(255, 150, 90) else Ui.alpha(accent, 170))
+            letterSpacing = .14f
+            setPadding(0, dp(2), 0, 0)
+        })
+        header.addView(titleCol)
+        val closeBtnM = FrameLayout(this).apply {
+            background = Ui.rect(Ui.alpha(pal.text, 12), dp(10).toFloat())
+            isClickable = true; isFocusable = true; pressable(0.90f)
+        }
+        closeBtnM.addView(IconView(this, IconView.Icon.CLOSE, Ui.alpha(pal.text, 180), 2.4f),
+            FrameLayout.LayoutParams(dp(14), dp(14), Gravity.CENTER))
+        val backBtnM = FrameLayout(this).apply {
+            background = Ui.rect(Ui.alpha(pal.text, 12), dp(10).toFloat())
+            isClickable = true; isFocusable = true; pressable(0.88f)
+        }
+        backBtnM.addView(IconView(this, IconView.Icon.CHEVRON, Ui.alpha(pal.text, 190), 2.5f),
+            FrameLayout.LayoutParams(dp(14), dp(14), Gravity.CENTER))
+        header.addView(backBtnM, LinearLayout.LayoutParams(dp(34), dp(34)).also { it.marginEnd = dp(8) })
+        header.addView(closeBtnM, LinearLayout.LayoutParams(dp(32), dp(32)))
+        content.addView(header)
+
+        content.addView(View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(-1, dp(1))
+            background = Ui.grad(
+                intArrayOf(Color.TRANSPARENT, Ui.alpha(accent, 100), Color.TRANSPARENT),
+                GradientDrawable.Orientation.LEFT_RIGHT, 0f
+            )
+        })
+
+        // ── Body ────────────────────────────────────────────────────
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+        }
+        // ── Peringatan kalau sinkron server terakhir gagal — supaya pengguna TAHU
+        // motif yang ditambah TIDAK benar-benar aman di server (bukan ditelan diam-diam).
+        if (syncErr != null) {
+            body.addView(TextView(this).apply {
+                text = "⚠ $syncErr\n\nMotif yang kamu tambah TIDAK tersimpan di server selama ini bermasalah — kalau app di-uninstall/reset sekarang, motif baru bisa hilang. Cek pengaturan Supabase (RLS policy tabel \"motifs\" & bucket \"motif-photos\")."
+                textSize = 10.5f
+                setTextColor(Color.rgb(255, 180, 140))
+                setLineSpacing(dp(2).toFloat(), 1.2f)
+                setPadding(dp(10), dp(9), dp(10), dp(9))
+                background = Ui.rect(Color.argb(40, 255, 140, 60), dp(10).toFloat(), Color.argb(90, 255, 140, 60), dp(1))
+                layoutParams = LinearLayout.LayoutParams(-1, -2).also { it.bottomMargin = dp(10) }
+            })
+        }
+        body.addView(primaryButton("SCAN & COCOKKAN", "Cari motif paling mirip", pal) {
+            dismissMotifPanel(content) { promptMotifSourceFor("motif_match") }
+        })
+        val secondRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(8) }
+            addView(
+                menuTile(IconView.Icon.BOLT, "TAMBAH MOTIF", "Simpan ke database", pal) {
+                    dismissMotifPanel(content) { promptMotifSourceFor("motif_add") }
+                },
+                LinearLayout.LayoutParams(0, -2, 1f)
+            )
+            addView(
+                menuTile(IconView.Icon.LAYERS, "DATABASE", "Lihat & kelola", pal) {
+                    dismissMotifPanel(content) { showMotifDatabaseDialog() }
+                },
+                LinearLayout.LayoutParams(0, -2, 1f).also { it.marginStart = dp(8) }
+            )
+        }
+        body.addView(secondRow)
+        // ── Sinkron manual — supaya ada cara jelas untuk TAHU apakah hubungan ke
+        // server benar-benar jalan, bukan cuma asumsi "pasti kesinkron sendiri".
+        body.addView(
+            menuTile(IconView.Icon.RESET, "SINKRON SEKARANG", "Tarik motif baru dari server", pal) {
+                android.widget.Toast.makeText(this, "Menyinkronkan…", android.widget.Toast.LENGTH_SHORT).show()
+                scope.launch(Dispatchers.IO) {
+                    val added = MotifStore.syncFromServer(this@ScannerService)
+                    val err = MotifStore.lastSyncError(this@ScannerService)
+                    handler.post {
+                        val msg = when {
+                            err != null -> "⚠ Sinkron gagal: $err"
+                            added > 0 -> "✅ $added motif baru ditarik dari server"
+                            else -> "✅ Server terhubung — tidak ada motif baru"
+                        }
+                        android.widget.Toast.makeText(this@ScannerService, msg, android.widget.Toast.LENGTH_LONG).show()
+                        dismissMotifPanel(content) { showMotifPanel() } // refresh angka & status di header
+                    }
+                }
+            },
+            LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(8) }
+        )
+        // ── Upload ULANG semua motif lokal ke server — buat motif yang ditambah SEBELUM
+        // server dibetulkan (dulu kelihatan "tersimpan" tapi gagal sampai ke server diam-diam).
+        body.addView(
+            menuTile(IconView.Icon.BOLT, "UPLOAD SEMUA KE SERVER", "Backup motif lokal yang lama", pal) {
+                android.widget.Toast.makeText(this, "Mengunggah semua motif…", android.widget.Toast.LENGTH_SHORT).show()
+                scope.launch(Dispatchers.IO) {
+                    val result = MotifStore.pushAllLocalToServer(this@ScannerService)
+                    handler.post {
+                        val msg = if (result.success == result.total)
+                            "✅ Semua ${result.total} motif berhasil ter-backup ke server"
+                        else
+                            "⚠ ${result.success}/${result.total} berhasil. Gagal: ${result.lastError ?: "tidak diketahui"}"
+                        android.widget.Toast.makeText(this@ScannerService, msg, android.widget.Toast.LENGTH_LONG).show()
+                        dismissMotifPanel(content) { showMotifPanel() } // refresh status di header
+                    }
+                }
+            },
+            LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(8) }
+        )
+        content.addView(body)
+
+        // ── Window ───────────────────────────────────────────────────
+        val motifParams = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT, type,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply { gravity = Gravity.CENTER }
+
+        val motifBg = Ui.grad(
+            intArrayOf(Ui.alpha(Ui.mix(pal.bg, pal.surfaceHi, 0.6f), 248), Ui.alpha(pal.bgDeep, 250)),
+            GradientDrawable.Orientation.TOP_BOTTOM, dp(22).toFloat(),
+            Ui.alpha(accent, 90), dp(1)
+        )
+        val root = wrapScalablePanel(content, baseW, accent, pal.accent2, "scale_motif", motifBg, motifParams)
+
+        root.alpha = 0f; root.scaleX = 0.88f; root.scaleY = 0.88f
+        try { wm.addView(root, motifParams) } catch (_: Exception) { return }
+        root.animate().alpha(1f).scaleX(1f).scaleY(1f)
+            .setDuration(240).setInterpolator(android.view.animation.DecelerateInterpolator(2f)).start()
+
+        var dxM = 0f; var dyM = 0f
+        header.setOnTouchListener { _, e ->
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> { dxM = motifParams.x - e.rawX; dyM = motifParams.y - e.rawY }
+                MotionEvent.ACTION_MOVE -> {
+                    motifParams.x = (e.rawX + dxM).toInt()
+                    motifParams.y = (e.rawY + dyM).toInt()
+                    try { wm.updateViewLayout(root, motifParams) } catch (_: Exception) {}
+                }
+            }
+            true
+        }
+        motifPanelRoot = root
+        backBtnM.setOnClickListener { it.haptic(); dismissMotifPanel(content) { showMenu() } }
+        closeBtnM.setOnClickListener { dismissMotifPanel(content) }
+    }
+
+    private var motifPanelRoot: View? = null
+    private fun dismissMotifPanel(content: View, andThen: (() -> Unit)? = null) {
+        val root = motifPanelRoot ?: return
+        root.animate().alpha(0f).scaleX(0.88f).scaleY(0.88f).setDuration(170)
+            .setInterpolator(android.view.animation.AccelerateInterpolator(1.4f))
+            .withEndAction {
+                try { wm.removeView(root) } catch (_: Exception) {}
+                motifPanelRoot = null
+                andThen?.invoke()
+            }.start()
+    }
+
+    /** Tampilkan pilihan "Kamera" / "Galeri" untuk tujuan tertentu (cocokkan / tambah). */
+    private fun promptMotifSourceFor(purpose: String) {
+        showThemedChoice(
+            title = if (purpose == "motif_add") "Foto Motif Baru" else "Foto yang Mau Dicocokkan",
+            icon = IconView.Icon.CAPTURE,
+            options = listOf(
+                "📷  Ambil Foto (Kamera)" to { launchMediaPick("camera", purpose) },
+                "🖼️  Pilih dari Galeri" to { launchMediaPick("gallery", purpose) }
+            )
+        )
+    }
+
+    /** Buka Activity transparan yang beneran meluncurkan kamera/galeri sistem. */
+    private fun launchMediaPick(mode: String, purpose: String) {
+        try {
+            val i = Intent(this, MediaPickActivity::class.java).apply {
+                putExtra("mode", mode)
+                putExtra("purpose", purpose)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(i)
+        } catch (e: Exception) {
+            android.widget.Toast.makeText(this, "Gagal membuka $mode: ${e.message}", android.widget.Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    /** Dipanggil dari onStartCommand setelah MediaPickActivity mengirim balik URI foto. */
+    private fun handleMediaPicked(uri: Uri, purpose: String) {
+        scope.launch(Dispatchers.IO) {
+            try {
+                val input = contentResolver.openInputStream(uri) ?: throw Exception("Tidak bisa membaca foto")
+                val rawBmp = android.graphics.BitmapFactory.decodeStream(input)
+                input.close()
+                if (rawBmp == null) throw Exception("Format foto tidak didukung")
+                val maxDim = 800
+                val longSide = maxOf(rawBmp.width, rawBmp.height)
+                val scaleF = if (longSide > maxDim) maxDim.toFloat() / longSide else 1f
+                val bmp = if (scaleF < 1f) {
+                    android.graphics.Bitmap.createScaledBitmap(
+                        rawBmp, (rawBmp.width * scaleF).toInt(), (rawBmp.height * scaleF).toInt(), true
+                    )
+                } else rawBmp
+                handler.post {
+                    when (purpose) {
+                        "motif_add" -> promptMotifName(bmp)
+                        "motif_match" -> showMotifMatchResult(bmp)
+                    }
+                }
+            } catch (e: Exception) {
+                handler.post { android.widget.Toast.makeText(this@ScannerService, "Gagal memuat foto: ${e.message}", android.widget.Toast.LENGTH_SHORT).show() }
+            }
+        }
+    }
+
+    /** Dialog isi nama/kode motif, lalu simpan ke database offline (tanpa AI). */
+    private fun promptMotifName(bmp: android.graphics.Bitmap) {
+        showThemedInput(
+            title = "Nama / Kode Motif",
+            hint = "Contoh: Batik Parang, Kode A1, dst",
+            icon = IconView.Icon.BOLT
+        ) { name ->
+            scope.launch(Dispatchers.IO) {
+                val entry = MotifStore.addMotif(this@ScannerService, name, bmp)
+                val err = MotifStore.lastSyncError(this@ScannerService)
+                handler.post {
+                    // Kalau upload ke server gagal, bilang terus terang — jangan biarkan
+                    // pengguna mengira motifnya sudah aman tersinkron padahal belum.
+                    val msg = if (err != null)
+                        "Tersimpan LOKAL: ${entry.name}\n⚠ Belum sampai server: $err"
+                    else "Tersimpan & tersinkron: ${entry.name}"
+                    android.widget.Toast.makeText(
+                        this@ScannerService, msg, if (err != null) android.widget.Toast.LENGTH_LONG else android.widget.Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+        }
+    }
+
+    /** Cocokkan foto ke database lokal (hamming distance), tampilkan hasil terbaik. */
+    private fun showMotifMatchResult(bmp: android.graphics.Bitmap) {
+        scope.launch(Dispatchers.IO) {
+            val matches = MotifStore.findMatches(this@ScannerService, bmp, topN = 3)
+            handler.post {
+                if (matches.isEmpty()) {
+                    showThemedInfo(
+                        title = "Belum Ada Database",
+                        message = "Database motif masih kosong. Tambahkan motif dulu lewat \"Tambah Motif ke Database\".",
+                        icon = IconView.Icon.LAYERS
+                    )
+                    return@post
+                }
+                showMotifMatchResultWithPhotos(bmp, matches)
+            }
+        }
+    }
+
+    /**
+     * Sama seperti showMotifMatchResult, tapi menampilkan FOTO yang di-scan berdampingan
+     * dengan FOTO motif di database yang paling mirip — bukan cuma nama & persentase
+     * dalam teks — supaya pengguna bisa langsung lihat sendiri apakah cocoknya benar.
+     */
+    private fun showMotifMatchResultWithPhotos(
+        queryBmp: android.graphics.Bitmap,
+        matches: List<Pair<MotifEntry, Int>>
+    ) {
+        val pal = currentPal()
+        val best = matches.first()
+        val bestPct = MotifStore.similarityPercent(best.second)
+        val thumbPx = dp(118)
+
+        val body: (((() -> Unit)?) -> Unit) -> View = { _ ->
+            val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+            // ── Dua foto berdampingan: hasil SCAN (kiri) vs DATABASE (kanan) ──
+            val photoRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            fun photoColumn(label: String, bitmap: android.graphics.Bitmap?): LinearLayout =
+                LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    gravity = Gravity.CENTER_HORIZONTAL
+                    layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+                    val box = FrameLayout(this@ScannerService).apply {
+                        background = Ui.rect(Ui.alpha(pal.surfaceHi, 210), dp(12).toFloat(), Ui.alpha(pal.accent, 90), dp(1))
+                    }
+                    if (bitmap != null) {
+                        box.addView(ImageView(this@ScannerService).apply {
+                            scaleType = ImageView.ScaleType.CENTER_CROP
+                            setImageBitmap(bitmap)
+                        }, FrameLayout.LayoutParams(thumbPx, thumbPx))
+                    } else {
+                        box.addView(IconView(this@ScannerService, IconView.Icon.LAYERS, Ui.alpha(pal.accent, 150)),
+                            FrameLayout.LayoutParams(dp(28), dp(28), Gravity.CENTER))
+                    }
+                    addView(box, LinearLayout.LayoutParams(thumbPx, thumbPx))
+                    addView(TextView(this@ScannerService).apply {
+                        text = label; textSize = 9.5f; gravity = Gravity.CENTER
+                        setTextColor(Ui.alpha(pal.text, 150)); letterSpacing = .10f
+                        maxLines = 1
+                        setPadding(0, dp(6), 0, 0)
+                    })
+                }
+            photoRow.addView(photoColumn("HASIL SCAN", queryBmp))
+            photoRow.addView(TextView(this).apply {
+                text = "VS"; textSize = 11f
+                setTextColor(Ui.alpha(pal.accent, 170))
+                typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
+                layoutParams = LinearLayout.LayoutParams(-2, -2).also { it.leftMargin = dp(8); it.rightMargin = dp(8) }
+            })
+            val matchThumb = decodeSampledBitmap(best.first.photoFile, thumbPx, thumbPx)
+            photoRow.addView(photoColumn(best.first.name.uppercase(Locale.US), matchThumb))
+            col.addView(photoRow)
+
+            // ── Persentase kemiripan ──────────────────────────────────────
+            col.addView(TextView(this).apply {
+                text = "$bestPct% MIRIP"
+                textSize = 16f; gravity = Gravity.CENTER
+                setTextColor(pal.accent)
+                typeface = android.graphics.Typeface.create("monospace", android.graphics.Typeface.BOLD)
+                letterSpacing = .06f
+                layoutParams = LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(14) }
+            })
+
+            // ── Kandidat lain (kalau ada) ─────────────────────────────────
+            if (matches.size > 1) {
+                col.addView(View(this).apply {
+                    layoutParams = LinearLayout.LayoutParams(-1, dp(1)).also { it.topMargin = dp(12); it.bottomMargin = dp(8) }
+                    background = Ui.rect(Ui.alpha(pal.text, 18), 0f)
+                })
+                col.addView(TextView(this).apply {
+                    text = "KANDIDAT LAIN"; textSize = 9f
+                    setTextColor(Ui.alpha(pal.text, 140)); letterSpacing = .16f
+                    typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
+                    layoutParams = LinearLayout.LayoutParams(-1, -2).also { it.bottomMargin = dp(4) }
+                })
+                matches.drop(1).forEach { (m, dist) ->
+                    col.addView(TextView(this).apply {
+                        text = "•  ${m.name}  (${MotifStore.similarityPercent(dist)}%)"
+                        textSize = 11.5f
+                        setTextColor(Ui.alpha(pal.text, 190))
+                        setPadding(0, dp(2), 0, dp(2))
+                    })
+                }
+            }
+            col
+        }
+
+        themedDialogWindow(
+            title = if (bestPct >= 80) "✅ Motif Ditemukan" else "⚠ Kurang Yakin",
+            icon = if (bestPct >= 80) IconView.Icon.CHECK else IconView.Icon.SPARKLE,
+            widthDp = 300,
+            body = body,
+            actions = listOf(DialogAction("OK", style = 1))
+        )
+    }
+
+    /** Daftar motif di database — tampil dengan thumbnail foto, tap salah satu untuk hapus. */
+    private fun showMotifDatabaseDialog() {
+        val all = MotifStore.loadAll(this)
+        val pal = currentPal()
+        if (all.isEmpty()) {
+            showThemedInfo(
+                title = "Database Motif",
+                message = "Belum ada motif tersimpan.",
+                icon = IconView.Icon.LAYERS
+            )
+            return
+        }
+        val sdf = java.text.SimpleDateFormat("dd MMM yyyy", Locale("id", "ID"))
+        val thumbPx = dp(52)
+
+        val list = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+        }
+
+        all.forEachIndexed { idx, entry ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(8), dp(8), dp(8), dp(8))
+                isClickable = true; isFocusable = true
+                background = Ui.ripple(
+                    Ui.alpha(pal.accent, 60),
+                    Ui.rect(Ui.alpha(pal.surfaceHi, 170), dp(12).toFloat()),
+                    dp(12).toFloat()
+                )
+                layoutParams = LinearLayout.LayoutParams(-1, -2).also { if (idx > 0) it.topMargin = dp(6) }
+            }
+
+            val thumbBox = FrameLayout(this).apply {
+                background = Ui.rect(Ui.alpha(pal.accent, 26), dp(10).toFloat())
+            }
+            val bmp = decodeSampledBitmap(entry.photoFile, thumbPx, thumbPx)
+            if (bmp != null) {
+                thumbBox.addView(
+                    ImageView(this).apply {
+                        scaleType = ImageView.ScaleType.CENTER_CROP
+                        setImageBitmap(bmp)
+                    },
+                    FrameLayout.LayoutParams(thumbPx, thumbPx)
+                )
+            } else {
+                // Foto gak kebaca dari disk (misal belum sempat ke-sync) — tampilkan ikon placeholder.
+                thumbBox.addView(
+                    IconView(this, IconView.Icon.LAYERS, Ui.alpha(pal.accent, 160)),
+                    FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER)
+                )
+            }
+            row.addView(thumbBox, LinearLayout.LayoutParams(thumbPx, thumbPx))
+
+            val col = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, -2, 1f).also { it.marginStart = dp(12) }
+            }
+            col.addView(TextView(this).apply {
+                text = entry.name; textSize = 13.5f
+                setTextColor(pal.text)
+                typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
+                maxLines = 1
+            })
+            col.addView(TextView(this).apply {
+                text = sdf.format(java.util.Date(entry.addedAt)); textSize = 10f
+                setTextColor(Ui.alpha(pal.text, 140))
+                setPadding(0, dp(3), 0, 0)
+            })
+            row.addView(col)
+
+            row.addView(
+                IconView(this, IconView.Icon.CLOSE, Ui.alpha(pal.text, 130), 2.2f),
+                LinearLayout.LayoutParams(dp(15), dp(15)).also { it.marginStart = dp(6) }
+            )
+
+            row.pressable(0.97f)
+            row.setOnClickListener {
+                it.haptic()
+                showThemedConfirm(
+                    title = "Hapus Motif?",
+                    message = "Hapus \"${entry.name}\" dari database?",
+                    icon = IconView.Icon.CLOSE,
+                    confirmLabel = "Hapus",
+                    danger = true
+                ) {
+                    scope.launch(Dispatchers.IO) {
+                        MotifStore.deleteMotif(this@ScannerService, entry.id)
+                        handler.post {
+                            android.widget.Toast.makeText(this@ScannerService, "Dihapus", android.widget.Toast.LENGTH_SHORT).show()
+                            showMotifDatabaseDialog() // refresh daftar
+                        }
+                    }
+                }
+            }
+
+            list.addView(row)
+        }
+
+        // ScrollView dengan tinggi maksimum ~45% layar, biar gak kepanjangan kalau motif banyak
+        // tapi tetap pas (gak ada ruang kosong) kalau motifnya dikit.
+        val maxH = (resources.displayMetrics.heightPixels * 0.45).toInt()
+        val scroll = object : ScrollView(this) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val capped = android.view.View.MeasureSpec.makeMeasureSpec(maxH, android.view.View.MeasureSpec.AT_MOST)
+                super.onMeasure(widthMeasureSpec, capped)
+            }
+        }
+        scroll.isVerticalScrollBarEnabled = false
+        scroll.overScrollMode = View.OVER_SCROLL_NEVER
+        scroll.addView(list)
+
+        themedDialogWindow(
+            title = "Database Motif (${all.size})",
+            icon = IconView.Icon.LAYERS,
+            message = "Tap salah satu untuk hapus.",
+            widthDp = 320,
+            body = { _ -> scroll },
+            actions = listOf(DialogAction("Tutup", style = 0))
+        )
+    }
+
+    private fun showChatAI(
+        prefillImage: String? = null,
+        prefillImageMime: String = "image/jpeg",
+        prefillText: String = ""
+    ) {
+        val pal = currentPal()
+        val accent = pal.accent
+        val type = if (Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                   else WindowManager.LayoutParams.TYPE_PHONE
+
+        val history = mutableListOf<JSONObject>()
+        val API_KEY   = prefs.getString("groq_api_key", "")?.ifBlank { "" } ?: ""
+        val API_URL   = prefs.getString("api_url", "https://api.groq.com/openai/v1/chat/completions") ?: "https://api.groq.com/openai/v1/chat/completions"
+        val API_MODEL = prefs.getString("api_model", "openai/gpt-oss-20b") ?: "openai/gpt-oss-20b"
+        val AUTH_TYPE = prefs.getString("ai_auth_type", "bearer") ?: "bearer"
+        var pendingImageBase64: String? = prefillImage
+        var pendingImageMime: String = prefillImageMime
+
+        val dm = resources.displayMetrics
+        val chatW = (dm.widthPixels * 0.93).toInt()
+
+        // ── Konten (dibungkus panel scalable di bawah) ─────────────────
+        val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+        // ── Header ──────────────────────────────────────────────────
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            background = Ui.grad(
+                intArrayOf(Ui.alpha(pal.surfaceHi, 240), Ui.alpha(pal.surface, 225)),
+                GradientDrawable.Orientation.TOP_BOTTOM, dp(20).toFloat()
+            )
+        }
+
+        // Tombol BACK (kiri) — kembali ke menu utama
+        val backBtn = FrameLayout(this).apply {
+            background = Ui.rect(Ui.alpha(accent, 22), dp(10).toFloat())
+            isClickable = true; isFocusable = true; pressable(0.88f)
+        }
+        // Gambar chevron menghadap kiri (rotate 180°)
+        val backIcon = IconView(this, IconView.Icon.CHEVRON, Ui.alpha(accent, 220), 2.4f).apply {
+            rotation = 180f
+        }
+        backBtn.addView(backIcon, FrameLayout.LayoutParams(dp(16), dp(16), Gravity.CENTER))
+        header.addView(backBtn, LinearLayout.LayoutParams(dp(34), dp(34)).also { it.marginEnd = dp(8) })
+
+        // Icon + judul
+        val iconBox = FrameLayout(this).apply {
+            background = Ui.rect(Ui.alpha(accent, 36), dp(11).toFloat())
+        }
+        iconBox.addView(IconView(this, IconView.Icon.SPARKLE, accent),
+            FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER))
+        header.addView(iconBox, LinearLayout.LayoutParams(dp(34), dp(34)))
+
+        val titleCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f).also { it.marginStart = dp(9) }
+        }
+        val providerName = prefs.getString("ai_provider", "Groq")?.uppercase() ?: "GROQ"
+        titleCol.addView(TextView(this).apply {
+            text = "CHAT AI"; textSize = 13.5f; setTextColor(pal.text)
+            typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
+            letterSpacing = .07f
+        })
+        titleCol.addView(TextView(this).apply {
+            text = "SCANER AI  ·  $providerName"; textSize = 9f
+            setTextColor(Ui.alpha(accent, 175)); letterSpacing = .18f
+            setPadding(0, dp(1), 0, 0)
+        })
+        header.addView(titleCol)
+
+        // Status dot (online/offline indikator)
+        val statusDotView = View(this).apply {
+            background = Ui.rect(if (API_KEY.isBlank()) Color.rgb(255, 85, 85) else Color.rgb(60, 220, 120), dp(5).toFloat())
+        }
+        header.addView(statusDotView, LinearLayout.LayoutParams(dp(8), dp(8)).also {
+            it.marginEnd = dp(10); it.gravity = Gravity.CENTER_VERTICAL
+        })
+
+        // Tombol CLOSE (kanan)
+        val closeBtn = FrameLayout(this).apply {
+            background = Ui.rect(Ui.alpha(pal.text, 14), dp(10).toFloat())
+            isClickable = true; isFocusable = true; pressable(0.88f)
+        }
+        closeBtn.addView(IconView(this, IconView.Icon.CLOSE, Ui.alpha(pal.text, 190), 2.5f),
+            FrameLayout.LayoutParams(dp(14), dp(14), Gravity.CENTER))
+        header.addView(closeBtn, LinearLayout.LayoutParams(dp(34), dp(34)))
+        content.addView(header)
+
+        // Divider accent
+        content.addView(View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(-1, dp(1))
+            background = Ui.grad(
+                intArrayOf(Color.TRANSPARENT, Ui.alpha(accent, 110), Ui.alpha(pal.accent2, 60), Color.TRANSPARENT),
+                GradientDrawable.Orientation.LEFT_RIGHT, 0f
+            )
+        })
+
+        // ── Chat messages area ───────────────────────────────────────
+        // Tinggi area pesan DIBATASI sendiri (cappedScrollView), supaya tetap bisa
+        // discroll meski panel ini di-scale/resize (panel mengukur konten apa adanya,
+        // jadi list tanpa batas tinggi akan "memanjang" menampung semua pesan sekaligus).
+        var chatScrollCapPx = (dm.heightPixels * 0.42).toInt()
+        val chatBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(10), dp(10), dp(10), dp(6))
+        }
+        val scrollView = cappedScrollView { chatScrollCapPx }.apply {
+            layoutParams = LinearLayout.LayoutParams(-1, -2)
+            addView(chatBox)
+        }
+        content.addView(scrollView)
+
+        // Helper: tambah bubble chat
+        fun addBubble(text: String, isUser: Boolean) {
+            handler.post {
+                // Avatar / label kecil di atas bubble AI
+                if (!isUser) {
+                    val aiLabel = TextView(this).apply {
+                        this.text = "  $providerName"; textSize = 9f
+                        setTextColor(Ui.alpha(accent, 150)); letterSpacing = .14f
+                        setPadding(dp(4), dp(2), 0, 0)
+                    }
+                    val aiLabelLp = LinearLayout.LayoutParams(-2, -2).apply {
+                        topMargin = dp(10); gravity = Gravity.START
+                    }
+                    chatBox.addView(aiLabel, aiLabelLp)
+                }
+
+                val bubbleBg = if (isUser)
+                    Ui.grad(intArrayOf(accent, pal.accent2),
+                        GradientDrawable.Orientation.TL_BR, dp(18).toFloat(), 0, 0).also {
+                        it.cornerRadii = floatArrayOf(
+                            dp(18).toFloat(), dp(18).toFloat(),
+                            dp(5).toFloat(),  dp(18).toFloat(),
+                            dp(18).toFloat(), dp(18).toFloat(),
+                            dp(18).toFloat(), dp(18).toFloat()
+                        )
+                    }
+                else
+                    GradientDrawable().apply {
+                        setColor(Ui.alpha(pal.surfaceHi, 220))
+                        cornerRadii = floatArrayOf(
+                            dp(5).toFloat(),  dp(18).toFloat(),
+                            dp(18).toFloat(), dp(18).toFloat(),
+                            dp(18).toFloat(), dp(18).toFloat(),
+                            dp(18).toFloat(), dp(18).toFloat()
+                        )
+                        setStroke(dp(1), Ui.alpha(accent, 50))
+                    }
+
+                val lp = LinearLayout.LayoutParams(-2, -2).apply {
+                    topMargin = dp(3)
+                    if (isUser) { gravity = Gravity.END; marginStart = dp(52) }
+                    else         { gravity = Gravity.START; marginEnd = dp(52) }
+                }
+                val msgView = TextView(this).apply {
+                    this.text = text; textSize = 13f
+                    setTextColor(if (isUser) pal.onAccent else pal.text)
+                    background = bubbleBg
+                    setPadding(dp(13), dp(10), dp(13), dp(10))
+                    layoutParams = lp
+                    setLineSpacing(dp(2).toFloat(), 1.3f)
+                    alpha = 0f
+                    translationY = dp(10).toFloat()
+                    translationX = if (isUser) dp(6).toFloat() else -dp(6).toFloat()
+                }
+                chatBox.addView(msgView)
+                msgView.animate()
+                    .alpha(1f).translationY(0f).translationX(0f)
+                    .setDuration(240)
+                    .setInterpolator(android.view.animation.DecelerateInterpolator(2.2f))
+                    .start()
+                scrollView.post { scrollView.fullScroll(ScrollView.FOCUS_DOWN) }
+            }
+        }
+
+        // Helper: typing indicator animasi titik-titik
+        var typingView: TextView? = null
+        fun showTyping() {
+            handler.post {
+                typingView = TextView(this).apply {
+                    text = "●  ●  ●"; textSize = 10f
+                    setTextColor(Ui.alpha(accent, 160))
+                    setPadding(dp(14), dp(8), dp(14), dp(8))
+                    background = GradientDrawable().apply {
+                        setColor(Ui.alpha(pal.surfaceHi, 180))
+                        cornerRadius = dp(14).toFloat()
+                        setStroke(dp(1), Ui.alpha(accent, 40))
+                    }
+                    val lp = LinearLayout.LayoutParams(-2, -2).apply {
+                        topMargin = dp(6); gravity = Gravity.START
+                    }
+                    layoutParams = lp
+                    alpha = 0f
+                }
+                chatBox.addView(typingView)
+                typingView?.animate()?.alpha(1f)?.setDuration(200)?.start()
+                scrollView.post { scrollView.fullScroll(ScrollView.FOCUS_DOWN) }
+            }
+        }
+        fun hideTyping() {
+            handler.post {
+                typingView?.let {
+                    it.animate().alpha(0f).setDuration(150).withEndAction { chatBox.removeView(it) }.start()
+                }
+                typingView = null
+            }
+        }
+
+        // ── Divider tipis sebelum input ──────────────────────────────
+        content.addView(View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(-1, dp(1))
+            background = Ui.rect(Ui.alpha(pal.surfaceHi, 120), 0f)
+        })
+
+        // ── Input row ───────────────────────────────────────────────
+        val inputRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.BOTTOM
+            setPadding(dp(10), dp(8), dp(10), dp(10))
+            background = Ui.rect(Ui.alpha(pal.bgDeep, 230), 0f)
+        }
+
+        // Tombol foto
+        val photoBtn = FrameLayout(this).apply {
+            background = Ui.grad(
+                intArrayOf(Ui.alpha(accent, 50), Ui.alpha(pal.accent2, 40)),
+                GradientDrawable.Orientation.TL_BR, dp(13).toFloat()
+            )
+            isClickable = true; isFocusable = true; pressable(0.90f)
+        }
+        photoBtn.addView(TextView(this).apply {
+            text = "📷"; textSize = 17f; gravity = Gravity.CENTER
+        }, FrameLayout.LayoutParams(dp(26), dp(26), Gravity.CENTER))
+        inputRow.addView(photoBtn, LinearLayout.LayoutParams(dp(42), dp(42)).also {
+            it.marginEnd = dp(7)
+            it.bottomMargin = dp(1)
+        })
+
+        // Input field
+        val inputField = EditText(ContextThemeWrapper(this, android.R.style.Theme_DeviceDefault)).apply {
+            hint = "Tulis pesan…"; textSize = 13.5f
+            setTextColor(pal.text)
+            setHintTextColor(Ui.alpha(pal.text, 55))
+            background = Ui.grad(
+                intArrayOf(Ui.alpha(pal.surfaceHi, 220), Ui.alpha(pal.surface, 215)),
+                GradientDrawable.Orientation.TOP_BOTTOM, dp(16).toFloat(),
+                Ui.alpha(accent, 65), dp(1)
+            )
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            isSingleLine = false; maxLines = 4
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(7) }
+            if (prefillText.isNotEmpty()) { setText(prefillText); setSelection(prefillText.length) }
+        }
+        inputRow.addView(inputField)
+
+        // Tombol kirim
+        val sendBtn = FrameLayout(this).apply {
+            background = Ui.grad(intArrayOf(accent, pal.accent2),
+                GradientDrawable.Orientation.TL_BR, dp(13).toFloat())
+            isClickable = true; isFocusable = true; pressable(0.90f)
+        }
+        sendBtn.addView(IconView(this, IconView.Icon.CHEVRON, pal.onAccent, 2.7f),
+            FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER))
+        inputRow.addView(sendBtn, LinearLayout.LayoutParams(dp(42), dp(42)).also {
+            it.bottomMargin = dp(1)
+        })
+        content.addView(inputRow)
+
+        // ── Logika kirim pesan ───────────────────────────────────────
+        fun sendMessage() {
+            val userText = inputField.text.toString().trim()
+            val imgB64 = pendingImageBase64
+            val imgMime = pendingImageMime
+            if (userText.isEmpty() && imgB64 == null) return
+            inputField.text.clear()
+            pendingImageBase64 = null
+            val displayText = if (userText.isEmpty()) "[Foto]" else userText
+            addBubble(displayText, isUser = true)
+            showTyping()
+            scope.launch(Dispatchers.IO) {
+                try {
+                    if (API_KEY.isBlank()) {
+                        hideTyping()
+                        addBubble("⚠ API Key belum diisi.\n\nBuka Pengaturan → pilih provider → isi API Key → SIMPAN.", isUser = false)
+                        return@launch
+                    }
+                    val client = OkHttpClient.Builder()
+                        .connectTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
+                        .readTimeout(60, java.util.concurrent.TimeUnit.SECONDS)
+                        .build()
+
+                    val effectiveAuth = when {
+                        AUTH_TYPE == "gemini" -> "gemini"
+                        AUTH_TYPE == "anthropic" -> "anthropic"
+                        API_URL.contains("generativelanguage.googleapis.com") -> "gemini"
+                        API_URL.contains("anthropic.com") -> "anthropic"
+                        else -> "bearer"
+                    }
+
+                    when (effectiveAuth) {
+
+                        "gemini" -> {
+                            val parts = org.json.JSONArray()
+                            if (imgB64 != null) {
+                                parts.put(org.json.JSONObject()
+                                    .put("inline_data", org.json.JSONObject()
+                                        .put("mime_type", imgMime)
+                                        .put("data", imgB64)))
+                            }
+                            if (userText.isNotEmpty()) parts.put(org.json.JSONObject().put("text", userText))
+                            val contents = org.json.JSONArray()
+                            history.forEach { msg ->
+                                val role = if (msg.getString("role") == "assistant") "model" else "user"
+                                contents.put(org.json.JSONObject()
+                                    .put("role", role)
+                                    .put("parts", org.json.JSONArray().put(org.json.JSONObject().put("text", msg.getString("content")))))
+                            }
+                            contents.put(org.json.JSONObject().put("role", "user").put("parts", parts))
+                            val body = org.json.JSONObject().put("contents", contents).toString()
+                            val req = Request.Builder()
+                                .url(API_URL)
+                                .header("content-type", "application/json")
+                                .header("x-goog-api-key", API_KEY)
+                                .post(body.toRequestBody("application/json".toMediaType()))
+                                .build()
+                            val resp = client.newCall(req).execute()
+                            val respBody = resp.body?.string() ?: ""
+                            hideTyping()
+                            if (resp.isSuccessful) {
+                                val reply = org.json.JSONObject(respBody)
+                                    .getJSONArray("candidates").getJSONObject(0)
+                                    .getJSONObject("content").getJSONArray("parts")
+                                    .getJSONObject(0).getString("text")
+                                history.add(org.json.JSONObject().put("role", "user").put("content", displayText))
+                                history.add(org.json.JSONObject().put("role", "assistant").put("content", reply))
+                                addBubble(reply, isUser = false)
+                            } else { addBubble("⚠ Gemini Error ${resp.code}: $respBody", isUser = false) }
+                        }
+
+                        "anthropic" -> {
+                            val messagesArr = org.json.JSONArray()
+                            history.forEach { messagesArr.put(it) }
+                            val userContent = if (imgB64 != null) {
+                                val contentArr = org.json.JSONArray()
+                                contentArr.put(org.json.JSONObject()
+                                    .put("type", "image")
+                                    .put("source", org.json.JSONObject()
+                                        .put("type", "base64")
+                                        .put("media_type", imgMime)
+                                        .put("data", imgB64)))
+                                if (userText.isNotEmpty()) contentArr.put(org.json.JSONObject().put("type", "text").put("text", userText))
+                                contentArr as Any
+                            } else { displayText as Any }
+                            messagesArr.put(org.json.JSONObject().put("role", "user").put("content", userContent))
+                            val body = org.json.JSONObject()
+                                .put("model", API_MODEL)
+                                .put("max_tokens", 1024)
+                                .put("messages", messagesArr).toString()
+                            val req = Request.Builder()
+                                .url(API_URL)
+                                .header("x-api-key", API_KEY)
+                                .header("anthropic-version", "2023-06-01")
+                                .header("content-type", "application/json")
+                                .post(body.toRequestBody("application/json".toMediaType()))
+                                .build()
+                            val resp = client.newCall(req).execute()
+                            val respBody = resp.body?.string() ?: ""
+                            hideTyping()
+                            if (resp.isSuccessful) {
+                                val reply = org.json.JSONObject(respBody)
+                                    .getJSONArray("content").getJSONObject(0).getString("text")
+                                history.add(org.json.JSONObject().put("role", "user").put("content", displayText))
+                                history.add(org.json.JSONObject().put("role", "assistant").put("content", reply))
+                                addBubble(reply, isUser = false)
+                            } else { addBubble("⚠ Anthropic Error ${resp.code}: $respBody", isUser = false) }
+                        }
+
+                        else -> {
+                            val messagesArr = org.json.JSONArray()
+                            history.forEach { messagesArr.put(it) }
+                            val userContent: Any = if (imgB64 != null) {
+                                val contentArr = org.json.JSONArray()
+                                if (userText.isNotEmpty()) contentArr.put(org.json.JSONObject().put("type", "text").put("text", userText))
+                                contentArr.put(org.json.JSONObject()
+                                    .put("type", "image_url")
+                                    .put("image_url", org.json.JSONObject()
+                                        .put("url", "data:$imgMime;base64,$imgB64")))
+                                contentArr
+                            } else { displayText }
+                            messagesArr.put(org.json.JSONObject().put("role", "user").put("content", userContent))
+                            val body = org.json.JSONObject()
+                                .put("model", API_MODEL)
+                                .put("max_tokens", 1024)
+                                .put("messages", messagesArr).toString()
+                            val reqBuilder = Request.Builder()
+                                .url(API_URL)
+                                .header("Authorization", "Bearer $API_KEY")
+                                .header("content-type", "application/json")
+                            if (API_URL.contains("openrouter.ai")) {
+                                reqBuilder.header("HTTP-Referer", "https://github.com/XhanzCodeX/OHQty-Scanner")
+                                reqBuilder.header("X-Title", "OHQty Scanner")
+                            }
+                            val req = reqBuilder.post(body.toRequestBody("application/json".toMediaType())).build()
+                            val resp = client.newCall(req).execute()
+                            val respBody = resp.body?.string() ?: ""
+                            hideTyping()
+                            if (resp.isSuccessful) {
+                                val reply = org.json.JSONObject(respBody).getJSONArray("choices")
+                                    .getJSONObject(0).getJSONObject("message").getString("content")
+                                history.add(org.json.JSONObject().put("role", "user").put("content", displayText))
+                                history.add(org.json.JSONObject().put("role", "assistant").put("content", reply))
+                                addBubble(reply, isUser = false)
+                            } else { addBubble("⚠ Error ${resp.code}: $respBody", isUser = false) }
+                        }
+                    }
+                } catch (e: Exception) {
+                    hideTyping()
+                    addBubble("⚠ Gagal konek: ${e.message}", isUser = false)
+                }
+            }
+        }
+
+        sendBtn.setOnClickListener { sendMessage() }
+        inputField.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == android.view.inputmethod.EditorInfo.IME_ACTION_SEND) {
+                sendMessage(); true
+            } else false
+        }
+
+        // ── Tombol foto handler ──────────────────────────────────────
+        photoBtn.setOnClickListener {
+            it.haptic()
+            showThemedChoice(
+                title = "Pilih Sumber Foto",
+                icon = IconView.Icon.CAPTURE,
+                options = listOf(
+                    "📷  Kamera" to {
+                        val intent = android.content.Intent(android.provider.MediaStore.ACTION_IMAGE_CAPTURE)
+                        intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                        startActivity(intent)
+                        addBubble("ℹ Foto dari kamera tidak bisa langsung dikirim. Gunakan galeri setelah ambil foto.", isUser = false)
+                    },
+                    "🖼️  Galeri" to {
+                        val intent = android.content.Intent(android.content.Intent.ACTION_PICK,
+                            android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI)
+                        intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                        startActivity(intent)
+                        addBubble("ℹ Pilih foto dari galeri tidak bisa langsung dari floating window. Gunakan fitur screenshot.", isUser = false)
+                    },
+                    "📸  Screenshot Layar" to {
+                        handler.postDelayed({
+                            try {
+                                val latestBmp = lastScreenshot
+                                if (latestBmp != null) {
+                                    val baos = java.io.ByteArrayOutputStream()
+                                    latestBmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 82, baos)
+                                    val b64 = android.util.Base64.encodeToString(baos.toByteArray(), android.util.Base64.NO_WRAP)
+                                    pendingImageBase64 = b64
+                                    pendingImageMime = "image/jpeg"
+                                    addBubble("📸 Screenshot siap — tulis pertanyaan lalu kirim.", isUser = false)
+                                } else {
+                                    addBubble("⚠ Belum ada screenshot. Aktifkan scanner terlebih dahulu.", isUser = false)
+                                }
+                            } catch (e: Exception) {
+                                addBubble("⚠ Gagal ambil screenshot: ${e.message}", isUser = false)
+                            }
+                        }, 400)
+                    }
+                )
+            )
+        }
+
+        // ── Window params ────────────────────────────────────────────
+        val chatParams = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT, type,
+            WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = (dm.widthPixels * 0.035).toInt()
+            y = (dm.heightPixels * 0.07).toInt()
+        }
+
+        val chatBg = Ui.grad(
+            intArrayOf(Ui.alpha(Ui.mix(pal.bg, pal.surfaceHi, 0.6f), 252), Ui.alpha(pal.bgDeep, 254)),
+            GradientDrawable.Orientation.TOP_BOTTOM, dp(20).toFloat(), Ui.alpha(accent, 100), dp(1)
+        )
+        val root = wrapScalablePanel(content, chatW, accent, pal.accent2, "scale_chat", chatBg, chatParams, dp(20).toFloat(), dp(28).toFloat())
+
+        // Keyboard muncul → panel digeser ke atas & area pesan dipersempit sedikit,
+        // supaya kotak input selalu kelihatan di atas keyboard.
+        val chatYNormal = (dm.heightPixels * 0.07).toInt()
+        val chatScrollCapNormal = (dm.heightPixels * 0.42).toInt()
+        val chatScrollCapFocused = (dm.heightPixels * 0.22).toInt()
+        inputField.setOnFocusChangeListener { _, hasFocus ->
+            chatScrollCapPx = if (hasFocus) chatScrollCapFocused else chatScrollCapNormal
+            chatParams.y = if (hasFocus) dp(8) else chatYNormal
+            scrollView.requestLayout()
+            root.requestLayout()
+            try { wm.updateViewLayout(root, chatParams) } catch (_: Exception) {}
+        }
+
+        // Drag header (geser posisi panel) — resize lebar/tinggi pakai pinch
+        // atau seret grip di pojok kanan-bawah, sama seperti menu utama.
+        var dxC = 0f; var dyC = 0f
+        header.setOnTouchListener { _, e ->
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> { dxC = chatParams.x - e.rawX; dyC = chatParams.y - e.rawY }
+                MotionEvent.ACTION_MOVE -> {
+                    chatParams.x = (e.rawX + dxC).toInt()
+                    chatParams.y = (e.rawY + dyC).toInt()
+                    try { wm.updateViewLayout(root, chatParams) } catch (_: Exception) {}
+                }
+            }
+            true
+        }
+
+        // ── Aksi tombol BACK — tutup chat lalu buka menu ─────────────
+        fun dismissChat(andThen: (() -> Unit)? = null) {
+            root.animate()
+                .alpha(0f).scaleX(0.90f).scaleY(0.90f)
+                .setDuration(180)
+                .setInterpolator(android.view.animation.AccelerateInterpolator(1.5f))
+                .withEndAction {
+                    try { wm.removeView(root) } catch (_: Exception) {}
+                    andThen?.invoke()
+                }.start()
+        }
+
+        backBtn.setOnClickListener {
+            it.haptic()
+            dismissChat { showMenu() }
+        }
+
+        closeBtn.setOnClickListener {
+            dismissChat()
+        }
+
+        // ── Greeting awal ────────────────────────────────────────────
+        val provName = prefs.getString("ai_provider", "Groq") ?: "Groq"
+        val greeting = if (API_KEY.isBlank())
+            "⚠ API Key belum diisi!\n\nBuka Pengaturan → pilih provider → isi API Key → SIMPAN."
+        else
+            "Halo! Saya AI dari $provName.\nAda yang bisa saya bantu seputar scan atau lainnya? 😊"
+        addBubble(greeting, isUser = false)
+        if (prefillImage != null) {
+            addBubble("📷 Foto motif siap dianalisis — edit pertanyaannya kalau perlu, lalu tekan kirim.", isUser = false)
+        }
+
+        // Animasi masuk
+        root.alpha = 0f; root.scaleX = 0.92f; root.scaleY = 0.92f
+        try { wm.addView(root, chatParams) } catch (e: Exception) {
+            update("Gagal buka Chat AI: ${e.message}"); return
+        }
+
+        root.animate().alpha(1f).scaleX(1f).scaleY(1f)
+            .setDuration(240).setInterpolator(android.view.animation.DecelerateInterpolator(2f)).start()
+    }
+
+    // ══════════════════════════════════════════════════════════════════
+    //  QUIZ SOLVER — scan soal di layar & jawab otomatis pakai AI
+    // ══════════════════════════════════════════════════════════════════
+    private fun showQuizSolver() {
+        val pal = currentPal()
+        val accent = pal.accent
+        val type = if (Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                   else WindowManager.LayoutParams.TYPE_PHONE
+        val dm = resources.displayMetrics
+
+        val API_KEY   = prefs.getString("groq_api_key", "")?.ifBlank { "" } ?: ""
+        val API_URL   = prefs.getString("api_url", "https://api.groq.com/openai/v1/chat/completions") ?: "https://api.groq.com/openai/v1/chat/completions"
+        val API_MODEL = prefs.getString("api_model", "openai/gpt-oss-20b") ?: "openai/gpt-oss-20b"
+        val AUTH_TYPE = prefs.getString("ai_auth_type", "bearer") ?: "bearer"
+
+        val rootW = minOf(dp(360), dm.widthPixels - dp(16))
+
+        // ── Konten (dibungkus panel scalable di bawah) ─────────────────
+        // lateinit karena tombol BACK di header dibuat lebih dulu dari panel-nya
+        lateinit var root: FloatingPanel
+        val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+        // ── Header ──────────────────────────────────────────────────
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            background = Ui.grad(
+                intArrayOf(Ui.alpha(pal.surfaceHi, 240), Ui.alpha(pal.surface, 225)),
+                GradientDrawable.Orientation.TOP_BOTTOM, dp(22).toFloat()
+            )
+        }
+        val iconBox = FrameLayout(this).apply {
+            background = Ui.rect(Ui.alpha(accent, 36), dp(12).toFloat())
+        }
+        iconBox.addView(IconView(this, IconView.Icon.BOLT, accent),
+            FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER))
+        header.addView(iconBox, LinearLayout.LayoutParams(dp(38), dp(38)))
+
+        val titleCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f).also { it.marginStart = dp(12) }
+        }
+        titleCol.addView(TextView(this).apply {
+            text = "SCAN SOAL"; textSize = 15f; setTextColor(pal.text)
+            typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
+            letterSpacing = .07f
+        })
+        titleCol.addView(TextView(this).apply {
+            text = "AI JAWAB OTOMATIS"; textSize = 9f
+            setTextColor(Ui.alpha(accent, 175)); letterSpacing = .18f
+            setPadding(0, dp(2), 0, 0)
+        })
+        header.addView(titleCol)
+
+        val closeBtn = FrameLayout(this).apply {
+            background = Ui.rect(Ui.alpha(pal.text, 14), dp(10).toFloat())
+            isClickable = true; isFocusable = true; pressable(0.88f)
+        }
+        closeBtn.addView(IconView(this, IconView.Icon.CLOSE, Ui.alpha(pal.text, 190), 2.5f),
+            FrameLayout.LayoutParams(dp(14), dp(14), Gravity.CENTER))
+        val backBtnQuiz = FrameLayout(this).apply {
+            background = Ui.rect(Ui.alpha(pal.text, 12), dp(10).toFloat())
+            isClickable = true; isFocusable = true; pressable(0.88f)
+        }
+        backBtnQuiz.addView(IconView(this, IconView.Icon.CHEVRON, Ui.alpha(pal.text, 190), 2.5f),
+            FrameLayout.LayoutParams(dp(14), dp(14), Gravity.CENTER))
+        header.addView(backBtnQuiz, LinearLayout.LayoutParams(dp(34), dp(34)).also { it.marginEnd = dp(8) })
+        backBtnQuiz.setOnClickListener {
+            root.animate().alpha(0f).scaleX(0.82f).scaleY(0.82f).setDuration(180)
+                .setInterpolator(android.view.animation.AccelerateInterpolator(1.4f))
+                .withEndAction { try { wm.removeView(root) } catch (_: Exception) {}; showMenu() }.start()
+        }
+        header.addView(closeBtn, LinearLayout.LayoutParams(dp(34), dp(34)))
+        content.addView(header)
+
+        // Divider
+        content.addView(View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(-1, dp(1))
+            background = Ui.grad(
+                intArrayOf(Color.TRANSPARENT, Ui.alpha(accent, 110), Color.TRANSPARENT),
+                GradientDrawable.Orientation.LEFT_RIGHT, 0f
+            )
+        })
+
+        // ── Body ────────────────────────────────────────────────────
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+        }
+
+        // Info label
+        val infoLabel = TextView(this).apply {
+            text = "Tekan SCAN untuk membaca soal di layar saat ini, lalu AI akan menjawabnya."
+            textSize = 11.5f
+            setTextColor(Ui.alpha(pal.text, 180))
+            setLineSpacing(0f, 1.35f)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = Ui.rect(Ui.alpha(accent, 14), dp(12).toFloat(), Ui.alpha(accent, 40), dp(1))
+            layoutParams = LinearLayout.LayoutParams(-1, -2).also { it.bottomMargin = dp(12) }
+        }
+        body.addView(infoLabel)
+
+        // Soal area (editable — user bisa koreksi manual)
+        val soalLabel = TextView(this).apply {
+            text = "SOAL TERDETEKSI"; textSize = 9f
+            setTextColor(Ui.alpha(accent, 160)); letterSpacing = .20f
+            typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(-1, -2).also { it.bottomMargin = dp(4) }
+        }
+        body.addView(soalLabel)
+
+        val soalInput = EditText(android.view.ContextThemeWrapper(this, android.R.style.Theme_DeviceDefault)).apply {
+            hint = "Soal akan muncul di sini setelah SCAN…\nAtau ketik/paste soal manual."
+            textSize = 12.5f; setTextColor(pal.text)
+            setHintTextColor(Ui.alpha(pal.text, 50))
+            isSingleLine = false; maxLines = 6
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = Ui.grad(
+                intArrayOf(Ui.alpha(pal.surfaceHi, 220), Ui.alpha(pal.surface, 210)),
+                GradientDrawable.Orientation.TOP_BOTTOM, dp(14).toFloat(), Ui.alpha(accent, 60), dp(1)
+            )
+            layoutParams = LinearLayout.LayoutParams(-1, -2).also { it.bottomMargin = dp(10) }
+        }
+        body.addView(soalInput)
+
+        // Jawaban area
+        val jawabanLabel = TextView(this).apply {
+            text = "JAWABAN AI"; textSize = 9f
+            setTextColor(Ui.alpha(accent, 160)); letterSpacing = .20f
+            typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(-1, -2).also { it.bottomMargin = dp(4) }
+        }
+        body.addView(jawabanLabel)
+
+        val jawabanText = TextView(this).apply {
+            text = "—"; textSize = 13f
+            setTextColor(pal.text)
+            setLineSpacing(0f, 1.4f)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = Ui.rect(Ui.alpha(accent, 10), dp(14).toFloat(), Ui.alpha(accent, 35), dp(1))
+            layoutParams = LinearLayout.LayoutParams(-1, -2).also { it.bottomMargin = dp(14) }
+        }
+        body.addView(jawabanText)
+
+        // ── Tombol baris ────────────────────────────────────────────
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(-1, -2)
+        }
+
+        fun quizBtn(label: String, filled: Boolean = false): TextView = TextView(this).apply {
+            text = label; textSize = 12f; gravity = Gravity.CENTER
+            letterSpacing = .08f
+            typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
+            setPadding(dp(14), dp(11), dp(14), dp(11))
+            setTextColor(if (filled) pal.onAccent else Ui.alpha(pal.text, 190))
+            background = if (filled)
+                Ui.ripple(Ui.alpha(pal.onAccent, 55),
+                    Ui.grad(intArrayOf(accent, pal.accent2), GradientDrawable.Orientation.LEFT_RIGHT, dp(12).toFloat()),
+                    dp(12).toFloat())
+            else
+                Ui.ripple(Ui.alpha(accent, 60),
+                    Ui.rect(Ui.alpha(accent, 22), dp(12).toFloat(), Ui.alpha(accent, 55), dp(1)),
+                    dp(12).toFloat())
+            isClickable = true; isFocusable = true; pressable(0.95f)
+        }
+
+        val scanBtn  = quizBtn("📷 SCAN LAYAR")
+        val jawabBtn = quizBtn("⚡ JAWAB", filled = true)
+        val copyBtn  = quizBtn("📋 COPY")
+
+        btnRow.addView(scanBtn,  LinearLayout.LayoutParams(-2, -2))
+        btnRow.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+        btnRow.addView(copyBtn,  LinearLayout.LayoutParams(-2, -2).also { it.marginEnd = dp(8) })
+        btnRow.addView(jawabBtn, LinearLayout.LayoutParams(-2, -2))
+        body.addView(btnRow)
+
+        val scrollBody = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            addView(body)
+        }
+        val maxH = (dm.heightPixels * 0.70).toInt()
+        content.addView(scrollBody, LinearLayout.LayoutParams(-1, maxH.coerceAtMost(dp(560))))
+
+        // ── Window params ────────────────────────────────────────────
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT, type,
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.CENTER
+            softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+        }
+
+        val quizBg = Ui.grad(
+            intArrayOf(Ui.alpha(Ui.mix(pal.bg, pal.surfaceHi, 0.6f), 252), Ui.alpha(pal.bgDeep, 254)),
+            GradientDrawable.Orientation.TOP_BOTTOM, dp(22).toFloat(), Ui.alpha(accent, 100), dp(1)
+        )
+        root = wrapScalablePanel(content, rootW, accent, pal.accent2, "scale_quiz", quizBg, params, dp(22).toFloat(), dp(28).toFloat())
+
+        // Pop-in animasi (alpha/scale di-set SEBELUM addView agar tidak ada kedipan)
+        root.alpha = 0f; root.scaleX = 0.84f; root.scaleY = 0.84f
+        try { wm.addView(root, params) } catch (_: Exception) { return }
+
+        // ── Drag header ──────────────────────────────────────────────
+        var dxQ = 0f; var dyQ = 0f; var sxQ = 0; var syQ = 0
+        header.setOnTouchListener { _, e ->
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> { dxQ = e.rawX; dyQ = e.rawY; sxQ = params.x; syQ = params.y }
+                MotionEvent.ACTION_MOVE -> {
+                    params.x = sxQ + (e.rawX - dxQ).toInt()
+                    params.y = syQ + (e.rawY - dyQ).toInt()
+                    try { wm.updateViewLayout(root, params) } catch (_: Exception) {}
+                }
+            }
+            true
+        }
+
+        // ── Fungsi kirim ke AI ───────────────────────────────────────
+        fun askAI(soal: String) {
+            if (soal.isBlank()) return
+            jawabanText.text = "⏳ AI sedang menjawab…"
+            jawabBtn.isEnabled = false
+
+            val systemPrompt = """Kamu adalah asisten pintar yang ahli menjawab berbagai soal pelajaran.
+Instruksi:
+1. Jawab soal dengan JELAS dan AKURAT
+2. Untuk pilihan ganda: sebutkan huruf pilihan (A/B/C/D) + penjelasan singkat MENGAPA itu benar
+3. Untuk essay/isian: berikan jawaban lengkap + langkah-langkah jika perlu
+4. Untuk matematika: tampilkan cara/langkah penyelesaian
+5. Gunakan bahasa Indonesia yang mudah dipahami
+6. Jangan bertele-tele, langsung ke jawaban"""
+
+            scope.launch(Dispatchers.IO) {
+                try {
+                    val client = OkHttpClient.Builder()
+                        .connectTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
+                        .readTimeout(60, java.util.concurrent.TimeUnit.SECONDS)
+                        .build()
+
+                    val effectiveAuth = when {
+                        AUTH_TYPE == "gemini" || API_URL.contains("generativelanguage.googleapis.com") -> "gemini"
+                        AUTH_TYPE == "anthropic" || API_URL.contains("anthropic.com") -> "anthropic"
+                        else -> "bearer"
+                    }
+
+                    val reply: String = when (effectiveAuth) {
+                        "gemini" -> {
+                            val parts = JSONArray()
+                            parts.put(JSONObject().put("text", "$systemPrompt\n\nSoal:\n$soal"))
+                            val contents = JSONArray()
+                            contents.put(JSONObject().put("role", "user").put("parts", parts))
+                            val body = JSONObject().put("contents", contents).toString()
+                            val req = okhttp3.Request.Builder()
+                                .url(API_URL)
+                                .header("content-type", "application/json")
+                                .header("x-goog-api-key", API_KEY)
+                                .post(body.toRequestBody("application/json".toMediaType()))
+                                .build()
+                            val resp = client.newCall(req).execute()
+                            val rb = resp.body?.string() ?: ""
+                            if (resp.isSuccessful)
+                                JSONObject(rb).getJSONArray("candidates").getJSONObject(0)
+                                    .getJSONObject("content").getJSONArray("parts")
+                                    .getJSONObject(0).getString("text")
+                            else "⚠ Gemini Error ${resp.code}: $rb"
+                        }
+                        "anthropic" -> {
+                            val messagesArr = JSONArray()
+                            messagesArr.put(JSONObject().put("role", "user").put("content", "Soal:\n$soal"))
+                            val body = JSONObject()
+                                .put("model", API_MODEL)
+                                .put("max_tokens", 1024)
+                                .put("system", systemPrompt)
+                                .put("messages", messagesArr).toString()
+                            val req = okhttp3.Request.Builder()
+                                .url(API_URL)
+                                .header("x-api-key", API_KEY)
+                                .header("anthropic-version", "2023-06-01")
+                                .header("content-type", "application/json")
+                                .post(body.toRequestBody("application/json".toMediaType()))
+                                .build()
+                            val resp = client.newCall(req).execute()
+                            val rb = resp.body?.string() ?: ""
+                            if (resp.isSuccessful)
+                                JSONObject(rb).getJSONArray("content").getJSONObject(0).getString("text")
+                            else "⚠ Anthropic Error ${resp.code}: $rb"
+                        }
+                        else -> {
+                            val messagesArr = JSONArray()
+                            messagesArr.put(JSONObject().put("role", "system").put("content", systemPrompt))
+                            messagesArr.put(JSONObject().put("role", "user").put("content", "Soal:\n$soal"))
+                            val body = JSONObject()
+                                .put("model", API_MODEL)
+                                .put("max_tokens", 1024)
+                                .put("messages", messagesArr).toString()
+                            val reqBuilder = okhttp3.Request.Builder()
+                                .url(API_URL)
+                                .header("Authorization", "Bearer $API_KEY")
+                                .header("content-type", "application/json")
+                            if (API_URL.contains("openrouter.ai")) {
+                                reqBuilder.header("HTTP-Referer", "https://github.com/XhanzCodeX/OHQty-Scanner")
+                                reqBuilder.header("X-Title", "OHQty Scanner")
+                            }
+                            val resp = client.newCall(reqBuilder.post(body.toRequestBody("application/json".toMediaType())).build()).execute()
+                            val rb = resp.body?.string() ?: ""
+                            if (resp.isSuccessful)
+                                JSONObject(rb).getJSONArray("choices").getJSONObject(0)
+                                    .getJSONObject("message").getString("content")
+                            else "⚠ Error ${resp.code}: $rb"
+                        }
+                    }
+
+                    handler.post {
+                        jawabanText.text = reply
+                        jawabBtn.isEnabled = true
+                        // Simpan ke riwayat
+                        quizHistory.add(0, QuizEntry(soal, reply))
+                        if (quizHistory.size > 50) quizHistory.removeAt(quizHistory.size - 1)
+                        if (screenReaderEnabled) speakResult(reply.take(200))
+                        hapticSuccess()
+                    }
+                } catch (e: Exception) {
+                    handler.post {
+                        jawabanText.text = "⚠ Gagal: ${e.message}"
+                        jawabBtn.isEnabled = true
+                    }
+                }
+            }
+        }
+
+        // ── SCAN LAYAR: baca teks via Accessibility ──────────────────
+        // region == null → scan seluruh layar; selain itu hanya area yang dipilih.
+        fun doScan(region: android.graphics.Rect?) {
+            // Sembunyikan panel menu sementara agar tidak ikut ke-scan
+            val quizPanelRef: android.view.View? = root
+            quizPanelRef?.visibility = android.view.View.GONE
+            soalInput.setText("⏳ Membaca layar…")
+            handler.postDelayed({
+                scope.launch {
+                    val teks = withContext(Dispatchers.IO) {
+                      if (region != null) {
+                        scanRegionText(region)
+                      } else {
+                        // Coba Accessibility Service dulu
+                        val accessibleText = ScrollAccessibilityService.current?.readActiveWindowText().orEmpty()
+                        if (accessibleText.isNotBlank()) {
+                            accessibleText
+                        } else {
+                            // Fallback: frame terbaru dari reader (tanpa membuang frame layar yang sedang diam)
+                            val freshBmp: Bitmap? = grabFreshBitmap()
+
+                            if (freshBmp != null) {
+                                // Update lastScreenshot dengan yang terbaru
+                                lastScreenshot?.recycle()
+                                lastScreenshot = freshBmp.copy(Bitmap.Config.ARGB_8888, false)
+                                val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+                                try {
+                                    recognizer.process(InputImage.fromBitmap(freshBmp, 0)).await().text
+                                } catch (_: Exception) { "" }
+                                finally {
+                                    recognizer.close()
+                                    freshBmp.recycle()
+                                }
+                            } else ""
+                        }
+                      }
+                    }
+                    handler.post {
+                        // Tampilkan kembali panel menu setelah scan selesai
+                        quizPanelRef?.visibility = android.view.View.VISIBLE
+                        if (teks.isBlank()) {
+                            soalInput.setText("⚠ Tidak ada teks terbaca. Pastikan:\n1. Izin Accessibility aktif\n2. Izin Screen Capture aktif\n3. Arahkan ke halaman soal dulu baru scan")
+                        } else {
+                            // Ekstrak bagian yang kemungkinan soal (ambil max 1500 karakter)
+                            val cleaned = teks.replace(Regex("\\s{3,}"), "\n").trim()
+                            soalInput.setText(if (cleaned.length > 1500) cleaned.take(1500) else cleaned)
+                        }
+                    }
+                }
+            }, 300)
+        }
+
+        scanBtn.setOnClickListener {
+            it.haptic()
+            if (!captureActive && ScrollAccessibilityService.current?.canScreenshot != true) {
+                android.widget.Toast.makeText(this, "Izin Screen Capture mati • beri izin, lalu tekan SCAN LAYAR lagi", android.widget.Toast.LENGTH_LONG).show()
+                requestCaptureAgain()
+                return@setOnClickListener
+            }
+            // Sembunyikan panel, lalu pengguna seret kotak di area yang mau di-scan.
+            root.visibility = android.view.View.GONE
+            startRegionSelect(
+                onRegion = { rect -> doScan(rect) },
+                onAll = { doScan(null) },
+                onCancel = { root.visibility = android.view.View.VISIBLE }
+            )
+        }
+
+        // ── JAWAB: kirim soal ke AI ───────────────────────────────────
+        jawabBtn.setOnClickListener {
+            it.haptic()
+            val soal = soalInput.text.toString().trim()
+            if (soal.isBlank() || soal.startsWith("⏳") || soal.startsWith("⚠")) {
+                jawabanText.text = "⚠ Scan dulu soalnya, atau ketik manual."
+                return@setOnClickListener
+            }
+            if (API_KEY.isBlank()) {
+                jawabanText.text = "⚠ API Key belum diisi!\nBuka Pengaturan → isi API Key → SIMPAN."
+                return@setOnClickListener
+            }
+            askAI(soal)
+        }
+
+        // ── COPY jawaban ─────────────────────────────────────────────
+        copyBtn.setOnClickListener {
+            it.haptic()
+            val jawaban = jawabanText.text.toString()
+            if (jawaban == "—" || jawaban.isBlank()) return@setOnClickListener
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+            cm.setPrimaryClip(android.content.ClipData.newPlainText("Jawaban AI", jawaban))
+            copyBtn.text = "✓ COPIED"
+            handler.postDelayed({ copyBtn.text = "📋 COPY" }, 1500)
+        }
+
+        // ── CLOSE ────────────────────────────────────────────────────
+        closeBtn.setOnClickListener {
+            it.haptic()
+            root.animate().alpha(0f).scaleX(0.88f).scaleY(0.88f).setDuration(180)
+                .setInterpolator(android.view.animation.AccelerateInterpolator(1.4f))
+                .withEndAction { try { wm.removeView(root) } catch (_: Exception) {} }.start()
+        }
+
+        // Pop-in animasi
+        root.animate().alpha(1f).scaleX(1f).scaleY(1f)
+            .setDuration(280).setInterpolator(android.view.animation.OvershootInterpolator(1.5f)).start()
+    }
+
+    // ══════════════════════════════════════════════════════════════════
+    //  RIWAYAT GABUNGAN — riwayat scan otomatis + riwayat soal
+    // ══════════════════════════════════════════════════════════════════
+    private fun showQuizHistory() {
+        val pal = currentPal()
+        val accent = pal.accent
+        val type = if (Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                   else WindowManager.LayoutParams.TYPE_PHONE
+        val dm = resources.displayMetrics
+
+        val rootW = minOf(dp(400), dm.widthPixels - dp(12))
+
+        // ── Tab state ────────────────────────────────────────────────
+        var activeTab = 0  // 0 = Scan, 1 = Soal
+
+        // ── Konten (dibungkus panel scalable di bawah) ─────────────────
+        val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+        // ── Header ───────────────────────────────────────────────────
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            background = Ui.grad(
+                intArrayOf(Ui.alpha(pal.surfaceHi, 240), Ui.alpha(pal.surface, 225)),
+                GradientDrawable.Orientation.TOP_BOTTOM, dp(22).toFloat()
+            )
+        }
+        val iconBox = FrameLayout(this).apply {
+            background = Ui.rect(Ui.alpha(accent, 36), dp(12).toFloat())
+        }
+        iconBox.addView(IconView(this, IconView.Icon.ACCESS, accent),
+            FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER))
+        header.addView(iconBox, LinearLayout.LayoutParams(dp(38), dp(38)))
+
+        val titleCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f).also { it.marginStart = dp(12) }
+        }
+        titleCol.addView(TextView(this).apply {
+            text = "RIWAYAT"; textSize = 15f; setTextColor(pal.text)
+            typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
+            letterSpacing = .07f
+        })
+        val subtitleTv = TextView(this).apply {
+            text = "${scanHistory.size} scan  ·  ${quizHistory.size} soal"; textSize = 9f
+            setTextColor(Ui.alpha(accent, 175)); letterSpacing = .18f
+            setPadding(0, dp(2), 0, 0)
+        }
+        titleCol.addView(subtitleTv)
+        header.addView(titleCol)
+
+        // Tombol BACK — kembali ke menu utama (posisi kiri judul, sebelum closeBtn)
+        val backBtnHistory = FrameLayout(this).apply {
+            background = Ui.rect(Ui.alpha(accent, 22), dp(10).toFloat())
+            isClickable = true; isFocusable = true; pressable(0.88f)
+        }
+        val backIconHistory = IconView(this, IconView.Icon.CHEVRON, Ui.alpha(accent, 220), 2.4f).apply {
+            rotation = 180f // flip ← (back)
+        }
+        backBtnHistory.addView(backIconHistory, FrameLayout.LayoutParams(dp(16), dp(16), Gravity.CENTER))
+        header.addView(backBtnHistory, LinearLayout.LayoutParams(dp(34), dp(34)).also { it.marginEnd = dp(6) })
+
+        val closeBtn = FrameLayout(this).apply {
+            background = Ui.rect(Ui.alpha(pal.text, 14), dp(10).toFloat())
+            isClickable = true; isFocusable = true; pressable(0.88f)
+        }
+        closeBtn.addView(IconView(this, IconView.Icon.CLOSE, Ui.alpha(pal.text, 190), 2.5f),
+            FrameLayout.LayoutParams(dp(14), dp(14), Gravity.CENTER))
+        header.addView(closeBtn, LinearLayout.LayoutParams(dp(34), dp(34)))
+        content.addView(header)
+
+        // Divider
+        content.addView(View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(-1, dp(1))
+            background = Ui.grad(
+                intArrayOf(Color.TRANSPARENT, Ui.alpha(accent, 110), Color.TRANSPARENT),
+                GradientDrawable.Orientation.LEFT_RIGHT, 0f
+            )
+        })
+
+        // ── Tab bar ───────────────────────────────────────────────────
+        val tabBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(8), dp(12), dp(0))
+            background = Ui.rect(Ui.alpha(pal.surfaceHi, 80), 0f)
+        }
+
+        fun tabBg(selected: Boolean) = if (selected)
+            Ui.ripple(Ui.alpha(pal.onAccent, 50),
+                Ui.grad(intArrayOf(accent, pal.accent2), GradientDrawable.Orientation.LEFT_RIGHT, dp(10).toFloat()),
+                dp(10).toFloat())
+        else
+            Ui.ripple(Ui.alpha(accent, 50),
+                Ui.rect(Ui.alpha(accent, 15), dp(10).toFloat(), Ui.alpha(accent, 35), dp(1)),
+                dp(10).toFloat())
+
+        val tabScan = TextView(this).apply {
+            text = "⚡ SCAN OTOMATIS"; textSize = 11f; gravity = Gravity.CENTER
+            letterSpacing = .07f
+            typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
+            setPadding(dp(14), dp(9), dp(14), dp(9))
+            setTextColor(pal.onAccent)
+            background = tabBg(true)
+            isClickable = true; isFocusable = true; pressable(0.95f)
+        }
+        val tabSoal = TextView(this).apply {
+            text = "📋 SOAL AI"; textSize = 11f; gravity = Gravity.CENTER
+            letterSpacing = .07f
+            typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
+            setPadding(dp(14), dp(9), dp(14), dp(9))
+            setTextColor(Ui.alpha(accent, 200))
+            background = tabBg(false)
+            isClickable = true; isFocusable = true; pressable(0.95f)
+        }
+        tabBar.addView(tabScan, LinearLayout.LayoutParams(0, -2, 1f))
+        tabBar.addView(View(this), LinearLayout.LayoutParams(dp(8), 1))
+        tabBar.addView(tabSoal, LinearLayout.LayoutParams(0, -2, 1f))
+        content.addView(tabBar, LinearLayout.LayoutParams(-1, -2).also { it.bottomMargin = dp(2) })
+
+        // Tab indicator line
+        val tabIndicator = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(-1, dp(2))
+            background = Ui.grad(intArrayOf(Color.TRANSPARENT, Ui.alpha(accent, 90), Color.TRANSPARENT),
+                GradientDrawable.Orientation.LEFT_RIGHT, 0f)
+        }
+        content.addView(tabIndicator)
+
+        // ── Content container (swap on tab click) ─────────────────────
+        val contentHolder = android.widget.FrameLayout(this)
+        val maxH = (dm.heightPixels * 0.60).toInt().coerceAtMost(dp(480))
+        content.addView(contentHolder, LinearLayout.LayoutParams(-1, maxH))
+
+        // ── Tombol bawah (clear) ──────────────────────────────────────
+        content.addView(View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(-1, dp(1))
+            background = Ui.rect(Ui.alpha(pal.text, 15), 0f)
+        })
+        val clearBtn = TextView(this).apply {
+            text = "🗑  HAPUS RIWAYAT INI"; textSize = 11.5f; gravity = Gravity.CENTER
+            setTextColor(Color.rgb(255, 92, 110))
+            letterSpacing = .08f
+            typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
+            setPadding(dp(16), dp(13), dp(16), dp(14))
+            isClickable = true; isFocusable = true; pressable(0.95f)
+            background = Ui.ripple(Color.argb(60, 255, 92, 110),
+                android.graphics.drawable.ColorDrawable(Color.TRANSPARENT), 0f)
+        }
+        content.addView(clearBtn)
+
+        // ── Fungsi buat konten tab Scan ───────────────────────────────
+        fun buildScanContent(): View {
+            val layout = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+            }
+            if (scanHistory.isEmpty()) {
+                layout.addView(TextView(this).apply {
+                    text = "Belum ada riwayat scan.\nTekan OTOMATIS untuk mulai scan pertama."
+                    textSize = 13f; gravity = Gravity.CENTER
+                    setTextColor(Ui.alpha(pal.text, 150))
+                    setLineSpacing(0f, 1.4f)
+                    setPadding(dp(20), dp(28), dp(20), dp(28))
+                })
+            } else {
+                val sdf = java.text.SimpleDateFormat("HH:mm  dd/MM/yy", java.util.Locale.getDefault())
+                scanHistory.forEachIndexed { idx, entry ->
+                    val card = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPadding(dp(12), dp(10), dp(12), dp(10))
+                        background = Ui.rect(Ui.alpha(pal.surfaceHi, 200), dp(14).toFloat(), Ui.alpha(accent, 40), dp(1))
+                        layoutParams = LinearLayout.LayoutParams(-1, -2).also {
+                            if (idx > 0) it.topMargin = dp(8)
+                        }
+                    }
+                    // Baris atas: timestamp + badge pages/records
+                    val topRow = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                    }
+                    topRow.addView(TextView(this).apply {
+                        text = sdf.format(java.util.Date(entry.timestamp))
+                        textSize = 10f; setTextColor(Ui.alpha(accent, 180))
+                        typeface = android.graphics.Typeface.MONOSPACE
+                        layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+                    })
+                    // Badge ringkas
+                    topRow.addView(TextView(this).apply {
+                        text = "${entry.pages} halaman  ·  ${entry.recordCount} record"
+                        textSize = 9f; setTextColor(Ui.alpha(pal.text, 150))
+                        typeface = android.graphics.Typeface.MONOSPACE
+                        gravity = Gravity.END
+                    })
+                    card.addView(topRow)
+
+                    // Total besar
+                    card.addView(TextView(this).apply {
+                        text = "TOTAL  ${entry.total}"
+                        textSize = 18f; setTextColor(accent)
+                        typeface = android.graphics.Typeface.create("monospace", android.graphics.Typeface.BOLD)
+                        setShadowLayer(dp(6).toFloat(), 0f, 0f, Ui.alpha(accent, 90))
+                        setPadding(0, dp(4), 0, dp(4))
+                    })
+
+                    // Divider
+                    card.addView(View(this).apply {
+                        background = Ui.rect(Ui.alpha(accent, 35), 0f)
+                        layoutParams = LinearLayout.LayoutParams(-1, dp(1)).also {
+                            it.topMargin = dp(2); it.bottomMargin = dp(6)
+                        }
+                    })
+
+                    // Rincian per item (maks 5 baris, sisanya "...")
+                    val summaryLines = entry.summary.lines()
+                        .filter { it.isNotBlank() && !it.contains("TOTAL KESELURUHAN", ignoreCase = true) }
+                    val displayLines = summaryLines.take(5)
+                    val more = summaryLines.size - displayLines.size
+                    for (line in displayLines) {
+                        card.addView(TextView(this).apply {
+                            text = "  $line"
+                            textSize = 11f; setTextColor(Ui.alpha(pal.text, 190))
+                            typeface = android.graphics.Typeface.MONOSPACE
+                            layoutParams = LinearLayout.LayoutParams(-1, -2).also { it.bottomMargin = dp(2) }
+                        })
+                    }
+                    if (more > 0) {
+                        card.addView(TextView(this).apply {
+                            text = "  +$more item lagi…"
+                            textSize = 10f; setTextColor(Ui.alpha(accent, 150))
+                            typeface = android.graphics.Typeface.MONOSPACE
+                        })
+                    }
+                    layout.addView(card)
+                }
+            }
+            return ScrollView(this).apply {
+                isVerticalScrollBarEnabled = false
+                overScrollMode = View.OVER_SCROLL_NEVER
+                addView(layout)
+            }
+        }
+
+        // ── Fungsi buat konten tab Soal ───────────────────────────────
+        fun buildSoalContent(): View {
+            val layout = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+            }
+            if (quizHistory.isEmpty()) {
+                layout.addView(TextView(this).apply {
+                    text = "Belum ada riwayat soal.\nScan soal dulu dari menu SCAN SOAL."
+                    textSize = 13f; gravity = Gravity.CENTER
+                    setTextColor(Ui.alpha(pal.text, 150))
+                    setLineSpacing(0f, 1.4f)
+                    setPadding(dp(20), dp(28), dp(20), dp(28))
+                })
+            } else {
+                val sdf = java.text.SimpleDateFormat("HH:mm  dd/MM/yy", java.util.Locale.getDefault())
+                quizHistory.forEachIndexed { idx, entry ->
+                    val card = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPadding(dp(12), dp(10), dp(12), dp(10))
+                        background = Ui.rect(Ui.alpha(pal.surfaceHi, 200), dp(14).toFloat(), Ui.alpha(accent, 40), dp(1))
+                        layoutParams = LinearLayout.LayoutParams(-1, -2).also {
+                            if (idx > 0) it.topMargin = dp(8)
+                        }
+                    }
+                    // Waktu
+                    card.addView(TextView(this).apply {
+                        text = sdf.format(java.util.Date(entry.timestamp))
+                        textSize = 9f; setTextColor(Ui.alpha(accent, 160))
+                        typeface = android.graphics.Typeface.MONOSPACE
+                        layoutParams = LinearLayout.LayoutParams(-1, -2).also { it.bottomMargin = dp(5) }
+                    })
+                    // Label SOAL
+                    card.addView(TextView(this).apply {
+                        text = "SOAL"
+                        textSize = 8.5f
+                        setTextColor(Ui.alpha(accent, 140))
+                        typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
+                        letterSpacing = .20f
+                    })
+                    val soalPreview = entry.question.take(140).replace('\n', ' ')
+                    card.addView(TextView(this).apply {
+                        text = soalPreview + if (entry.question.length > 140) "…" else ""
+                        textSize = 11.5f; setTextColor(Ui.alpha(pal.text, 215))
+                        typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
+                        setLineSpacing(0f, 1.3f)
+                        layoutParams = LinearLayout.LayoutParams(-1, -2).also { it.bottomMargin = dp(5) }
+                    })
+                    // Divider
+                    card.addView(View(this).apply {
+                        background = Ui.rect(Ui.alpha(accent, 35), 0f)
+                        layoutParams = LinearLayout.LayoutParams(-1, dp(1)).also {
+                            it.bottomMargin = dp(5)
+                        }
+                    })
+                    // Label JAWABAN
+                    card.addView(TextView(this).apply {
+                        text = "JAWABAN AI"
+                        textSize = 8.5f
+                        setTextColor(Ui.alpha(accent, 140))
+                        typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
+                        letterSpacing = .20f
+                    })
+                    val jawabanPreview = entry.answer.take(180).replace('\n', ' ')
+                    card.addView(TextView(this).apply {
+                        text = jawabanPreview + if (entry.answer.length > 180) "…" else ""
+                        textSize = 11f; setTextColor(Ui.alpha(pal.text, 180))
+                        setLineSpacing(0f, 1.3f)
+                    })
+                    layout.addView(card)
+                }
+            }
+            return ScrollView(this).apply {
+                isVerticalScrollBarEnabled = false
+                overScrollMode = View.OVER_SCROLL_NEVER
+                addView(layout)
+            }
+        }
+
+        // ── Render tab aktif ──────────────────────────────────────────
+        fun switchTab(tab: Int) {
+            activeTab = tab
+            contentHolder.removeAllViews()
+            contentHolder.addView(
+                (if (tab == 0) buildScanContent() else buildSoalContent()),
+                android.widget.FrameLayout.LayoutParams(-1, -1)
+            )
+            tabScan.setTextColor(if (tab == 0) pal.onAccent else Ui.alpha(accent, 200))
+            tabSoal.setTextColor(if (tab == 1) pal.onAccent else Ui.alpha(accent, 200))
+            tabScan.background = tabBg(tab == 0)
+            tabSoal.background = tabBg(tab == 1)
+            clearBtn.text = if (tab == 0) "🗑  HAPUS RIWAYAT SCAN" else "🗑  HAPUS RIWAYAT SOAL"
+        }
+
+        // Initial render
+        switchTab(0)
+
+        // Tab click
+        tabScan.setOnClickListener { it.haptic(); switchTab(0) }
+        tabSoal.setOnClickListener { it.haptic(); switchTab(1) }
+
+        // Clear handler
+        clearBtn.setOnClickListener { v ->
+            v.haptic()
+            if (activeTab == 0) scanHistory.clear() else quizHistory.clear()
+            subtitleTv.text = "${scanHistory.size} scan  ·  ${quizHistory.size} soal"
+            switchTab(activeTab)   // refresh konten
+        }
+
+        // ── Window params ─────────────────────────────────────────────
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT, type,
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
+            PixelFormat.TRANSLUCENT
+        ).apply { gravity = Gravity.CENTER }
+
+        val historyBg = Ui.grad(
+            intArrayOf(Ui.alpha(Ui.mix(pal.bg, pal.surfaceHi, 0.6f), 252), Ui.alpha(pal.bgDeep, 254)),
+            GradientDrawable.Orientation.TOP_BOTTOM, dp(22).toFloat(), Ui.alpha(accent, 100), dp(1)
+        )
+        val root = wrapScalablePanel(content, rootW, accent, pal.accent2, "scale_history", historyBg, params, dp(22).toFloat(), dp(28).toFloat())
+
+        // Pop-in animasi (alpha/scale di-set SEBELUM addView agar tidak ada kedipan)
+        root.alpha = 0f; root.scaleX = 0.84f; root.scaleY = 0.84f
+        try { wm.addView(root, params) } catch (_: Exception) { return }
+
+        // Drag
+        var dxH = 0f; var dyH = 0f; var sxH = 0; var syH = 0
+        header.setOnTouchListener { _, e ->
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> { dxH = e.rawX; dyH = e.rawY; sxH = params.x; syH = params.y }
+                MotionEvent.ACTION_MOVE -> {
+                    params.x = sxH + (e.rawX - dxH).toInt()
+                    params.y = syH + (e.rawY - dyH).toInt()
+                    try { wm.updateViewLayout(root, params) } catch (_: Exception) {}
+                }
+            }
+            true
+        }
+
+        // Helper dismiss dengan animasi
+        fun dismissHistory(andThen: (() -> Unit)? = null) {
+            root.animate().alpha(0f).scaleX(0.88f).scaleY(0.88f).setDuration(180)
+                .setInterpolator(android.view.animation.AccelerateInterpolator(1.4f))
+                .withEndAction {
+                    try { wm.removeView(root) } catch (_: Exception) {}
+                    andThen?.invoke()
+                }.start()
+        }
+
+        // Tombol BACK → tutup riwayat, buka menu utama kembali
+        backBtnHistory.setOnClickListener {
+            it.haptic()
+            dismissHistory { showMenu() }
+        }
+
+        // Tombol X → tutup saja (tanpa buka menu)
+        closeBtn.setOnClickListener {
+            it.haptic()
+            dismissHistory()
+        }
+
+        root.animate().alpha(1f).scaleX(1f).scaleY(1f)
+            .setDuration(280).setInterpolator(android.view.animation.OvershootInterpolator(1.5f)).start()
+    }
+
+    private fun update(message: String) {
+        handler.post {
+            status?.let {
+                it.text = message
+                it.animate().cancel()
+                it.alpha = 0.35f
+                it.animate().alpha(1f).setDuration(240).start()
+            }
+        }
+    }
+    private fun rounded(color: Int, stroke: Int, width: Int) = GradientDrawable().apply {
+        setColor(color); cornerRadius = dp(13).toFloat(); setStroke(dp(width), stroke)
+    }
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+    /** Decode foto dari disk dalam ukuran diperkecil (hemat memori) buat thumbnail database motif. */
+    private fun decodeSampledBitmap(path: String, reqWidth: Int, reqHeight: Int): android.graphics.Bitmap? {
+        return try {
+            val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            android.graphics.BitmapFactory.decodeFile(path, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+            var sample = 1
+            var halfW = bounds.outWidth / 2
+            var halfH = bounds.outHeight / 2
+            while ((halfW / sample) >= reqWidth && (halfH / sample) >= reqHeight) sample *= 2
+            val opts = android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
+            android.graphics.BitmapFactory.decodeFile(path, opts)
+        } catch (_: Exception) { null }
+    }
+
+    override fun onDestroy() {
+        handler.removeCallbacksAndMessages(null)
+        voiceEnabled = false
+        unmuteVoiceBeep()
+        try { scanningOverlay?.let { wm.removeView(it) } } catch (_: Exception) {}
+        scanningOverlay = null
+        try { notDetectedOverlay?.let { wm.removeView(it) } } catch (_: Exception) {}
+        notDetectedOverlay = null
+        tts?.stop(); tts?.shutdown()
+        soundPool?.release()
+        speechRecognizer?.destroy()
+        captureActive = false
+        scope.cancel()
+        try { bubble?.let { wm.removeView(it) } } catch (_: Exception) {}
+        try { panel?.let { wm.removeView(it) } } catch (_: Exception) {}
+        // BUG FIX: kalau service ini mati (mis. screen capture dihentikan) selagi panel
+        // Scan Motif masih kebuka, window-nya sebelumnya gak pernah dilepas dari
+        // WindowManager — bikin leak (dan bisa nge-crash service berikutnya kalau coba
+        // nambah window baru dengan token yang udah mati / BadTokenException).
+        try { motifPanelRoot?.let { wm.removeView(it) } } catch (_: Exception) {}
+        motifPanelRoot = null
+        endRegionSelect()
+        disableTapWatcher()
+        teardownCapture()
+        super.onDestroy()
+    }
+}

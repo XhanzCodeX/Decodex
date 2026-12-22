@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Foto sementara dari kamera untuk fitur Scan Motif disimpan di sini. -->
+    <cache-path name="motif_photos" path="motif_photos/" />
+</paths>

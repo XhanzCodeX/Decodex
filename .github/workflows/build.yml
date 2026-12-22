@@ -1,0 +1,37 @@
+name: Build APK
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      # Build ini memakai keystore/debug.keystore yang sudah di-commit di repo
+      # (lihat signingConfigs di app/build.gradle.kts) supaya tiap APK yang
+      # dihasilkan di sini punya sertifikat yang SAMA — jadi HP yang sudah
+      # install versi lama bisa update ke APK baru tanpa uninstall dulu,
+      # dan database motif / hasil scan di HP tidak ikut terhapus.
+      - name: Build APK
+        run: ./gradlew assembleDebug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: OHQty-Scanner-debug
+          path: app/build/outputs/apk/debug/*.apk
