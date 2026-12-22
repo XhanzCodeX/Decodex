@@ -27,6 +27,11 @@ jobs:
       # dihasilkan di sini punya sertifikat yang SAMA — jadi HP yang sudah
       # install versi lama bisa update ke APK baru tanpa uninstall dulu,
       # dan database motif / hasil scan di HP tidak ikut terhapus.
+      - name: Download model motif
+        run: |
+          mkdir -p app/src/main/assets
+          curl -fL -o app/src/main/assets/mobilenet_v3_large.tflite https://storage.googleapis.com/mediapipe-models/image_embedder/mobilenet_v3_large/float32/latest/mobilenet_v3_large.tflite
+
       - name: Build APK
         run: ./gradlew assembleDebug
 

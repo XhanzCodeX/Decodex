@@ -3733,8 +3733,8 @@ class ScannerService : Service() {
                 val longSide = maxOf(rawBmp.width, rawBmp.height)
                 val scaleF = if (longSide > maxDim) maxDim.toFloat() / longSide else 1f
                 val bmp = if (scaleF < 1f) {
-                    android.graphics.Bitmap.createScaledBitmap(
-                        rawBmp, (rawBmp.width * scaleF).toInt(), (rawBmp.height * scaleF).toInt(), true
+                    MotifStore.smoothDownscale(
+                        rawBmp, (rawBmp.width * scaleF).toInt(), (rawBmp.height * scaleF).toInt()
                     )
                 } else rawBmp
                 handler.post {
@@ -3757,7 +3757,12 @@ class ScannerService : Service() {
             icon = IconView.Icon.BOLT
         ) { name ->
             scope.launch(Dispatchers.IO) {
-                val entry = MotifStore.addMotif(this@ScannerService, name, bmp)
+                val entry = try {
+                    MotifStore.addMotif(this@ScannerService, name, bmp)
+                } catch (e: Exception) {
+                    handler.post { showThemedInfo(title = "Gagal Menyimpan", message = "${e.message}", icon = IconView.Icon.BOLT) }
+                    return@launch
+                }
                 val err = MotifStore.lastSyncError(this@ScannerService)
                 handler.post {
                     // Kalau upload ke server gagal, bilang terus terang — jangan biarkan
@@ -3786,7 +3791,12 @@ class ScannerService : Service() {
     /** Cocokkan foto ke database lokal (hamming distance), tampilkan hasil terbaik. */
     private fun showMotifMatchResult(bmp: android.graphics.Bitmap) {
         scope.launch(Dispatchers.IO) {
-            val matches = MotifStore.findMatches(this@ScannerService, bmp, topN = 3)
+            val matches = try {
+                MotifStore.findMatches(this@ScannerService, bmp, topN = 3)
+            } catch (e: Exception) {
+                handler.post { showThemedInfo(title = "Scan Gagal", message = "${e.message}", icon = IconView.Icon.BOLT) }
+                return@launch
+            }
             handler.post {
                 if (matches.isEmpty()) {
                     showThemedInfo(
