@@ -426,16 +426,67 @@ object MotifStore {
     fun findMatches(ctx: Context, bitmap: Bitmap, topN: Int = 3): List<Pair<MotifEntry, Int>> {
         // Motif bisa difoto miring/terbalik, jadi foto scan dicoba di 4 arah.
         val queries = listOf(0, 90, 180, 270).flatMap { parse(embed(ctx, rotate(bitmap, it))) }
+        val queryColor = meanLab(bitmap)
+        val querySolid = isSolid(bitmap)
         return loadAll(ctx)
             .map { m ->
                 val refs = parse(m.hash)
                 val best = queries.maxOf { q -> refs.maxOfOrNull { cosine(q, it) } ?: 0f }
-                m to ((1f - best.coerceIn(0f, 1f)) * 1000).toInt()
+                val patternGap = 1f - best.coerceIn(0f, 1f)
+                val photo = android.graphics.BitmapFactory.decodeFile(m.photoFile)
+                    ?: return@map m to (patternGap * 1000).toInt()
+                val refSolid = isSolid(photo)
+                val color = colorDistance(queryColor, meanLab(photo), bothSolid = querySolid && refSolid)
+                val gap = when {
+                    // Warna polos: tidak ada pola untuk dibandingkan, nilai dari warnanya saja.
+                    querySolid && refSolid -> color * 0.04f
+                    // Embedding kuat di pola tapi lemah di warna (toleransi 4 untuk pengaruh lampu).
+                    else -> patternGap + (color - 4f).coerceAtLeast(0f) * 0.02f +
+                        if (querySolid != refSolid) 0.2f else 0f
+                }
+                m to (gap.coerceAtMost(1f) * 1000).toInt()
             }
             .sortedBy { it.second }
             // Satu motif boleh punya banyak foto: tampilkan yang paling mirip saja per nama.
             .distinctBy { it.first.name.trim().lowercase() }
             .take(topN)
+    }
+
+    /** Warna rata-rata bagian tengah foto dalam CIELAB. */
+    private fun meanLab(bitmap: Bitmap): DoubleArray {
+        val side = (minOf(bitmap.width, bitmap.height) * 0.7f).toInt().coerceAtLeast(1)
+        val center = Bitmap.createBitmap(bitmap, (bitmap.width - side) / 2, (bitmap.height - side) / 2, side, side)
+        val lab = DoubleArray(3)
+        androidx.core.graphics.ColorUtils.colorToLAB(smoothDownscale(center, 1, 1).getPixel(0, 0), lab)
+        return lab
+    }
+
+    /** Selisih warna Lab. Untuk motif berpola, terang-gelap dibobot setengah (tergantung lampu). */
+    private fun colorDistance(a: DoubleArray, b: DoubleArray, bothSolid: Boolean): Float {
+        val dl = (a[0] - b[0]) * if (bothSolid) 1.0 else 0.5
+        val da = a[1] - b[1]
+        val db = a[2] - b[2]
+        return kotlin.math.sqrt(dl * dl + da * da + db * db).toFloat()
+    }
+
+    /**
+     * Polos = piksel bersebelahan hampir sama. Dipakai beda antar tetangga (bukan sebaran
+     * seluruh foto) supaya bayangan/gradasi lampu tidak membuat warna polos dianggap bermotif.
+     * Terukur: serat kayu 2,7-3,3; polos mendekati 0.
+     */
+    private fun isSolid(bitmap: Bitmap): Boolean {
+        val side = (minOf(bitmap.width, bitmap.height) * 0.7f).toInt().coerceAtLeast(1)
+        val center = Bitmap.createBitmap(bitmap, (bitmap.width - side) / 2, (bitmap.height - side) / 2, side, side)
+        val small = smoothDownscale(center, 64, 64)
+        val pixels = IntArray(64 * 64)
+        small.getPixels(pixels, 0, 64, 0, 0, 64, 64)
+        val gray = pixels.map { (((it shr 16) and 0xFF) + ((it shr 8) and 0xFF) + (it and 0xFF)) / 3.0 }
+        var diff = 0.0
+        for (y in 0 until 63) for (x in 0 until 63) {
+            val i = y * 64 + x
+            diff += kotlin.math.abs(gray[i] - gray[i + 1]) + kotlin.math.abs(gray[i] - gray[i + 64])
+        }
+        return diff / (63 * 63 * 2) < 1.5
     }
 
     private fun rotate(bitmap: Bitmap, degrees: Int): Bitmap {
@@ -446,8 +497,7 @@ object MotifStore {
 
     /**
      * Perkecil bertahap (maksimal setengah per langkah). Sekali lompat dari ratusan
-     * piksel ke 16x16 cuma mengambil sedikit sampel, sehingga geser sedikit saja
-     * sudah mengubah banyak bit hash.
+     * piksel ke ukuran kecil cuma mengambil sedikit sampel, sehingga detail hilang acak.
      */
     internal fun smoothDownscale(src: Bitmap, w: Int, h: Int): Bitmap {
         var current = src

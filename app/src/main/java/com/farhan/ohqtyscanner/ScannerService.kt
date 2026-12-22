@@ -3880,7 +3880,9 @@ class ScannerService : Service() {
             })
 
             // ── Kandidat lain (kalau ada) ─────────────────────────────────
-            if (matches.size > 1) {
+            // Kandidat di bawah 60% tidak relevan, jangan ditampilkan.
+            val others = matches.drop(1).filter { MotifStore.similarityPercent(it.second) >= 60 }
+            if (others.isNotEmpty()) {
                 col.addView(View(this).apply {
                     layoutParams = LinearLayout.LayoutParams(-1, dp(1)).also { it.topMargin = dp(12); it.bottomMargin = dp(8) }
                     background = Ui.rect(Ui.alpha(pal.text, 18), 0f)
@@ -3891,7 +3893,7 @@ class ScannerService : Service() {
                     typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
                     layoutParams = LinearLayout.LayoutParams(-1, -2).also { it.bottomMargin = dp(4) }
                 })
-                matches.drop(1).forEach { (m, dist) ->
+                others.forEach { (m, dist) ->
                     col.addView(TextView(this).apply {
                         text = "•  ${m.name}  (${MotifStore.similarityPercent(dist)}%)"
                         textSize = 11.5f
@@ -3903,9 +3905,13 @@ class ScannerService : Service() {
             col
         }
 
+        // Kalau dua kandidat teratas hampir seri, jangan klaim ditemukan.
+        val sure = bestPct >= 90 &&
+            (matches.size < 2 || bestPct - MotifStore.similarityPercent(matches[1].second) >= 4)
+
         themedDialogWindow(
-            title = if (bestPct >= 80) "✅ Motif Ditemukan" else "⚠ Kurang Yakin",
-            icon = if (bestPct >= 80) IconView.Icon.CHECK else IconView.Icon.SPARKLE,
+            title = if (sure) "✅ Motif Ditemukan" else "⚠ Kurang Yakin",
+            icon = if (sure) IconView.Icon.CHECK else IconView.Icon.SPARKLE,
             widthDp = 300,
             body = body,
             actions = listOf(DialogAction("OK", style = 1))
