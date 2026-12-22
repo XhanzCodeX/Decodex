@@ -3932,6 +3932,8 @@ class ScannerService : Service() {
         }
         val sdf = java.text.SimpleDateFormat("dd MMM yyyy", Locale("id", "ID"))
         val thumbPx = dp(52)
+        // Diisi saat dialog dibuat, supaya dialog lama bisa ditutup setelah menghapus.
+        var closeDialog: (((() -> Unit)?) -> Unit)? = null
 
         val list = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -4009,8 +4011,12 @@ class ScannerService : Service() {
                     scope.launch(Dispatchers.IO) {
                         MotifStore.deleteMotif(this@ScannerService, entry.id)
                         handler.post {
+                            val err = MotifStore.lastSyncError(this@ScannerService)
                             android.widget.Toast.makeText(this@ScannerService, "Dihapus", android.widget.Toast.LENGTH_SHORT).show()
-                            showMotifDatabaseDialog() // refresh daftar
+                            closeDialog?.invoke {
+                                showMotifDatabaseDialog() // refresh daftar
+                                if (err != null) showThemedInfo(title = "⚠ Server", message = err, icon = IconView.Icon.BOLT)
+                            }
                         }
                     }
                 }
@@ -4037,7 +4043,7 @@ class ScannerService : Service() {
             icon = IconView.Icon.LAYERS,
             message = "Tap salah satu untuk hapus.",
             widthDp = 320,
-            body = { _ -> scroll },
+            body = { dismiss -> closeDialog = dismiss; scroll },
             actions = listOf(DialogAction("Tutup", style = 0))
         )
     }

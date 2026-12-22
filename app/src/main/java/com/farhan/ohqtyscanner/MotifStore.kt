@@ -139,6 +139,12 @@ object MotifStore {
         prefs(ctx).edit().putString(KEY_INDEX, arr.toString()).apply()
     }
 
+    // Id motif yang dihapus di HP ini, supaya sinkron tidak memunculkannya lagi
+    // kalau penghapusan di server gagal.
+    private const val KEY_DELETED = "deleted_ids"
+    private fun deletedIds(ctx: Context): Set<String> =
+        prefs(ctx).getStringSet(KEY_DELETED, emptySet()).orEmpty()
+
     private const val KEY_LAST_SYNC_ERROR = "last_sync_error"
 
     /** Pesan error sinkron terakhir (upload/download/delete), buat ditampilkan ke pengguna. Null = baik-baik saja. */
@@ -185,6 +191,7 @@ object MotifStore {
             val target = all.find { it.id == id } ?: return
             try { File(target.photoFile).delete() } catch (_: Exception) {}
             saveAll(ctx, all - target)
+            prefs(ctx).edit().putStringSet(KEY_DELETED, deletedIds(ctx) + id).apply()
         }
         try { deleteFromServer(id); setLastSyncError(ctx, null) } catch (e: Exception) {
             setLastSyncError(ctx, "Hapus di server gagal: ${e.message ?: "tidak diketahui"}")
@@ -218,7 +225,7 @@ object MotifStore {
                 for (i in 0 until arr.length()) {
                     val o = arr.getJSONObject(i)
                     val id = o.getString("id")
-                    if (id in existingIds) continue
+                    if (id in existingIds || id in deletedIds(ctx)) continue
                     val photoUrl = o.getString("photo_url")
                     val localFile = File(photosDir(ctx), "$id.jpg")
                     try {
@@ -249,7 +256,7 @@ object MotifStore {
                 }
                 if (added > 0) synchronized(lock) {
                     val current = loadAll(ctx)
-                    val ids = current.map { it.id }.toSet()
+                    val ids = current.map { it.id }.toSet() + deletedIds(ctx)
                     saveAll(ctx, current + all.filter { it.id !in ids }.takeLast(added))
                 }
                 setLastSyncError(ctx, null)
@@ -440,8 +447,8 @@ object MotifStore {
                 val gap = when {
                     // Warna polos: tidak ada pola untuk dibandingkan, nilai dari warnanya saja.
                     querySolid && refSolid -> color * 0.04f
-                    // Embedding kuat di pola tapi lemah di warna (toleransi 4 untuk pengaruh lampu).
-                    else -> patternGap + (color - 4f).coerceAtLeast(0f) * 0.02f +
+                    // Embedding kuat di pola tapi lemah di warna (toleransi 3 untuk pengaruh lampu).
+                    else -> patternGap + (color - 3f).coerceAtLeast(0f) * 0.025f +
                         if (querySolid != refSolid) 0.2f else 0f
                 }
                 m to (gap.coerceAtMost(1f) * 1000).toInt()
@@ -461,9 +468,9 @@ object MotifStore {
         return lab
     }
 
-    /** Selisih warna Lab. Untuk motif berpola, terang-gelap dibobot setengah (tergantung lampu). */
+    /** Selisih warna Lab. Untuk motif berpola, terang-gelap dibobot 0,7 (tergantung lampu). */
     private fun colorDistance(a: DoubleArray, b: DoubleArray, bothSolid: Boolean): Float {
-        val dl = (a[0] - b[0]) * if (bothSolid) 1.0 else 0.5
+        val dl = (a[0] - b[0]) * if (bothSolid) 1.0 else 0.7
         val da = a[1] - b[1]
         val db = a[2] - b[2]
         return kotlin.math.sqrt(dl * dl + da * da + db * db).toFloat()
