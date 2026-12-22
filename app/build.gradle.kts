@@ -54,4 +54,8 @@ dependencies {
     implementation("com.google.mlkit:text-recognition:16.0.1")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("org.json:json:20240303")
+    // v8: baca tag EXIF Orientation dari foto kamera/galeri (lihat exifOrientationDegrees
+    // di ScannerService.kt) — tanpa ini, foto resolusi penuh dari kamera (yang pixelnya
+    // TIDAK diputar fisik, cuma ditandai lewat EXIF) kebaca miring 90/180/270 derajat.
+    implementation("androidx.exifinterface:exifinterface:1.3.7")
 }

@@ -3675,14 +3675,60 @@ class ScannerService : Service() {
         }
     }
 
+    /**
+     * BUG FIX AKURASI (penyebab foto-1-buat-database vs foto-2-buat-scan sering ga
+     * cocok padahal motifnya SAMA PERSIS): foto resolusi penuh dari kamera (lewat
+     * ACTION_IMAGE_CAPTURE + FileProvider, lihat MediaPickActivity) nulis file JPEG
+     * yang PIKSELNYA TIDAK diputar fisik — orientasi "tegak/miring" cuma ditandai lewat
+     * tag EXIF Orientation (sensor kamera HP memang fisiknya landscape; motret potret
+     * cuma nambah tag, bukan muter ulang JPEG resolusi penuh yang berat). Galeri/app foto
+     * BACA tag itu dan muter tampilannya, tapi BitmapFactory.decodeStream() di sini TIDAK
+     * — jadi bitmap yang kebaca ke app ini bisa KEPUTAR 90°/180°/270° dari yang kelihatan
+     * di layar. Kalau foto-1 (motret pegang HP satu posisi) dan foto-2 (motret pegang HP
+     * posisi beda dikit — sangat umum, orang jarang motret 2x persis sama posisi) punya
+     * tag EXIF berbeda, dHash/histogram jadi membandingkan 2 gambar yang secara PIKSEL
+     * literally terputar relatif satu sama lain walau YANG DIFOTO sama persis dan
+     * KELIHATAN sama di galeri — dan dHash/histogram sama sekali tidak tahan rotasi
+     * begini. Sekarang tag EXIF dibaca dan bitmap diputar balik ke orientasi yang BENAR
+     * SEBELUM diproses lebih lanjut, supaya foto database & foto scan selalu dibandingkan
+     * dalam orientasi "seperti yang kelihatan di layar", bukan orientasi sensor mentah.
+     */
+    private fun exifOrientationDegrees(uri: Uri): Int {
+        return try {
+            contentResolver.openInputStream(uri)?.use { stream ->
+                val exif = androidx.exifinterface.media.ExifInterface(stream)
+                when (exif.getAttributeInt(
+                    androidx.exifinterface.media.ExifInterface.TAG_ORIENTATION,
+                    androidx.exifinterface.media.ExifInterface.ORIENTATION_NORMAL
+                )) {
+                    androidx.exifinterface.media.ExifInterface.ORIENTATION_ROTATE_90 -> 90
+                    androidx.exifinterface.media.ExifInterface.ORIENTATION_ROTATE_180 -> 180
+                    androidx.exifinterface.media.ExifInterface.ORIENTATION_ROTATE_270 -> 270
+                    else -> 0
+                }
+            } ?: 0
+        } catch (_: Exception) { 0 } // Galeri/sumber tanpa EXIF (mis. screenshot) — anggap sudah tegak, aman.
+    }
+
+    private fun rotateBitmapIfNeeded(bitmap: android.graphics.Bitmap, degrees: Int): android.graphics.Bitmap {
+        if (degrees == 0) return bitmap
+        val matrix = android.graphics.Matrix().apply { postRotate(degrees.toFloat()) }
+        return try {
+            android.graphics.Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+        } catch (_: Exception) { bitmap }
+    }
+
     /** Dipanggil dari onStartCommand setelah MediaPickActivity mengirim balik URI foto. */
     private fun handleMediaPicked(uri: Uri, purpose: String) {
         scope.launch(Dispatchers.IO) {
             try {
                 val input = contentResolver.openInputStream(uri) ?: throw Exception("Tidak bisa membaca foto")
-                val rawBmp = android.graphics.BitmapFactory.decodeStream(input)
+                val decodedBmp = android.graphics.BitmapFactory.decodeStream(input)
                 input.close()
-                if (rawBmp == null) throw Exception("Format foto tidak didukung")
+                if (decodedBmp == null) throw Exception("Format foto tidak didukung")
+                // Luruskan dulu sesuai tag EXIF (lihat catatan di atas) SEBELUM diperkecil,
+                // supaya hitungan longSide/scaleF di bawah pakai lebar-tinggi yang sudah benar.
+                val rawBmp = rotateBitmapIfNeeded(decodedBmp, exifOrientationDegrees(uri))
                 val maxDim = 800
                 val longSide = maxOf(rawBmp.width, rawBmp.height)
                 val scaleF = if (longSide > maxDim) maxDim.toFloat() / longSide else 1f

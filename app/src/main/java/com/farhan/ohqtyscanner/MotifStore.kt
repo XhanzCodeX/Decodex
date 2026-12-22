@@ -66,13 +66,38 @@ object MotifStore {
     // FOCUS_FRACTIONS), dicoba juga beberapa GESERAN crop (lihat SHIFT_FRACTIONS) —
     // gabungan keduanya ada di SIGNATURE_VARIANTS, dan combinedDistance tetap mengambil
     // kombinasi PALING MIRIP dari semuanya.
-    private const val ALGO_VERSION = 7
+    // v8: BUG FIX akurasi UTAMA (penyebab hasil scan nunjuk ke motif yang SALAH padahal
+    // ada motif lain di database yang SECARA VISUAL lebih mirip): v6/v7 menguji toleransi
+    // skala+geseran dengan mencoba 14 varian crop per foto lalu membandingkan SEMUA
+    // kombinasi silang query-vs-database (14x14 = 196 pasangan) dan mengambil SATU nilai
+    // PALING KECIL saja. Ini ternyata kebablasan — makin banyak kombinasi yang dicoba,
+    // makin besar peluang nemu "kecocokan kebetulan" di salah satu dari 196 pasangan itu,
+    // dan motif bertekstur berulang (garis/serat/anyaman) PALING RENTAN kena ini karena
+    // bagian-bagiannya memang mirip satu sama lain — jadi motif yang SALAH tapi teksturnya
+    // "ramai" bisa menang dari motif yang BENAR cuma gara-gara satu dari 196 kombinasinya
+    // kebetulan nyambung, padahal motif itu sendiri sebenarnya tidak mirip. Sekarang
+    // combinedDistance TIDAK lagi mengambil nilai minimum tunggal, melainkan RATA-RATA
+    // dari beberapa kombinasi TERKECIL (lihat BEST_K_COMBOS) — kecocokan yang ASLI tetap
+    // dapat skor rendah (karena variasi kecil jarak/sudut foto tetap menghasilkan BANYAK
+    // kombinasi berdekatan yang sama-sama rendah, bukan cuma 1), sedangkan kecocokan
+    // KEBETULAN dari 1 kombinasi outlier di tengah 195 kombinasi lain yang jelek sekarang
+    // ketahan (rata-ratanya jadi tinggi lagi, tidak bisa menang sendirian).
+    // v8 juga merapatkan grid dHash dari 12x12 ke 16x16, supaya detail tekstur halus yang
+    // sebelumnya "menyatu" jadi sel yang sama di grid 12x12 (dan bikin 2 motif berbeda
+    // kebaca seolah identik) sekarang lebih kebeda.
+    private const val ALGO_VERSION = 8
     private const val KEY_ALGO_VERSION = "hash_algo_version"
-    // dHash gabungan: gradien horizontal + vertikal dari grid 12x12 (132 bit + 132 bit).
-    // Grid lebih rapat dari sebelumnya (9x9) supaya detail tekstur halus (mis. serat
-    // kayu) lebih kebaca, bukan cuma pola kasar.
-    private const val HASH_GRID = 12
-    private const val HASH_BITS = (HASH_GRID - 1) * HASH_GRID * 2 // = 264
+    // Berapa kombinasi (dari 196 pasangan skala/geseran) dengan jarak TERKECIL yang
+    // dirata-rata jadi skor akhir satu pasang motif (lihat combinedDistance & catatan v8
+    // di atas). 1 = perilaku lama (rawan ketipu kecocokan kebetulan). Dipilih 5 supaya
+    // tetap toleran ke variasi jarak/geser foto yang WAJAR (beberapa kombinasi di
+    // sekitarnya ikut rendah) tapi tidak gampang ketipu 1 kombinasi outlier.
+    private const val BEST_K_COMBOS = 5
+    // dHash gabungan: gradien horizontal + vertikal dari grid 16x16 (240 bit + 240 bit).
+    // Grid lebih rapat dari sebelumnya (12x12 → v8) supaya detail tekstur halus (mis.
+    // serat kayu, anyaman rapat) lebih kebeda antar motif yang mirip tapi beda.
+    private const val HASH_GRID = 16
+    private const val HASH_BITS = (HASH_GRID - 1) * HASH_GRID * 2 // = 480
     private const val ASSET_DIR = "motifs"
     private const val ASSET_MANIFEST = "motifs/motifs.json"
     private const val HUE_BUCKETS = 16
@@ -663,29 +688,40 @@ object MotifStore {
      * hashA/sigA/hashB/sigB adalah string MULTI-SKALA (digabung "|", lihat
      * multiScaleSignature). Query difoto belum tentu dari jarak/zoom yang persis sama
      * dengan foto yang tersimpan di database, jadi di sini dicoba SEMUA kombinasi
-     * skala query (i) vs skala database (j), dan diambil kombinasi yang jaraknya
-     * PALING KECIL (paling mirip) — itulah skor akhir yang dipakai.
+     * skala query (i) vs skala database (j).
+     *
+     * v8: BUKAN lagi mengambil kombinasi PALING KECIL sendirian (lihat catatan v8 di
+     * atas ALGO_VERSION) — itu kebablasan dan gampang ketipu kecocokan kebetulan di 1
+     * dari 196 pasangan, khususnya buat motif bertekstur berulang. Sekarang diambil
+     * RATA-RATA dari BEST_K_COMBOS kombinasi terkecil: kecocokan asli tetap rendah
+     * (banyak kombinasi di sekitar skala/geseran yang benar ikut rendah, bukan cuma 1
+     * titik), sedangkan 1 kombinasi outlier yang kebetulan rendah di tengah sisanya yang
+     * tinggi tidak lagi bisa mendominasi skor akhir sendirian.
      *
      * Tetap kompatibel dengan entri lama format 1-skala (sebelum migrasi selesai):
      * split("|") pada string tanpa "|" cuma menghasilkan list berisi 1 elemen, jadi
-     * otomatis diperlakukan sebagai "1 skala saja" tanpa perlu kode khusus.
+     * otomatis diperlakukan sebagai "1 skala saja" tanpa perlu kode khusus (kalau cuma
+     * ada <BEST_K_COMBOS kombinasi yang berhasil dihitung, dirata-rata apa adanya).
      */
     private fun combinedDistance(hashA: String, sigA: String, hashB: String, sigB: String): Int {
         val hashesA = hashA.split(SCALE_SEP)
         val sigsA = sigA.split(SCALE_SEP)
         val hashesB = hashB.split(SCALE_SEP)
         val sigsB = sigB.split(SCALE_SEP)
-        var best = Int.MAX_VALUE
+        val distances = ArrayList<Int>(hashesA.size * hashesB.size)
         for (i in hashesA.indices) {
             val hA = hashesA[i]
             val sA = sigsA.getOrElse(i) { "" }
             for (j in hashesB.indices) {
                 val hB = hashesB[j]
                 val sB = sigsB.getOrElse(j) { "" }
-                val d = combinedDistanceAt(hA, sA, hB, sB)
-                if (d < best) best = d
+                distances.add(combinedDistanceAt(hA, sA, hB, sB))
             }
         }
-        return if (best == Int.MAX_VALUE) HASH_BITS else best
+        if (distances.isEmpty()) return HASH_BITS
+        distances.sort()
+        val k = minOf(BEST_K_COMBOS, distances.size)
+        val topK = distances.subList(0, k)
+        return topK.sum() / k
     }
 }
