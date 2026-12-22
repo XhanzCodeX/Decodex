@@ -47,7 +47,16 @@ object MotifStore {
     // diperkecil ke grid, supaya foto KURANG CAHAYA (detail kepepet di area gelap)
     // dan foto yang ada titik SILAU/pantulan cahaya tetap bisa kebaca teksturnya —
     // lihat autoContrastAndLiftShadows().
-    private const val ALGO_VERSION = 5
+    // v6: BUG FIX UTAMA akurasi (penyebab 2 foto objek yang SAMA PERSIS cuma kebaca
+    // "59% mirip"): sebelumnya hash cuma dihitung dari SATU level crop (FOCUS_FRACTION
+    // tetap 0.70). Kalau foto kedua diambil dari jarak/zoom yang sedikit beda dari foto
+    // pertama (sangat umum — orang jarang motret persis sama jarak 2x), maka bagian yang
+    // "ketangkep" di grid 12x12 ikut bergeser semua, dan dHash+histogram jadi dianggap
+    // beda padahal objeknya identik. Sekarang tiap motif disimpan dalam BEBERAPA skala
+    // crop sekaligus (lihat FOCUS_FRACTIONS), dan saat membandingkan 2 motif, dicoba
+    // SEMUA kombinasi skala query vs skala database lalu diambil yang PALING MIRIP
+    // (lihat combinedDistance) — jadi beda jarak/zoom foto tidak lagi menjatuhkan skor.
+    private const val ALGO_VERSION = 6
     private const val KEY_ALGO_VERSION = "hash_algo_version"
     // dHash gabungan: gradien horizontal + vertikal dari grid 12x12 (132 bit + 132 bit).
     // Grid lebih rapat dari sebelumnya (9x9) supaya detail tekstur halus (mis. serat
@@ -60,9 +69,13 @@ object MotifStore {
     // Setelah di-crop jadi persegi, ambil cuma bagian TENGAH ini (fraksi dari sisi
     // persegi) buat dianalisis. Tujuannya: foto yang sama difoto 2x biasanya beda di
     // tangan/background di pinggir frame, bukan di objeknya sendiri — kalau pinggiran
-    // itu ikut dianalisis, bedanya bisa mendominasi hash padahal objeknya identik
-    // (inilah sebab utama hasil "69% mirip" utk 2 foto objek yg sama persis).
-    private const val FOCUS_FRACTION = 0.70f
+    // itu ikut dianalisis, bedanya bisa mendominasi hash padahal objeknya identik.
+    // v6: BUKAN cuma satu fraksi tetap lagi — dicoba BEBERAPA skala (dari yang mepet
+    // banget 0.45 sampai hampir seluruh frame 0.95) supaya foto yang diambil agak jauh
+    // atau agak dekat dari foto pembanding tetap bisa ketemu skala yang "pas" saat
+    // dicocokkan (lihat multiScaleSignature + combinedDistance).
+    private val FOCUS_FRACTIONS = floatArrayOf(0.45f, 0.55f, 0.65f, 0.75f, 0.85f, 0.95f)
+    private const val SCALE_SEP = "|"
 
     // ── Konfigurasi server Supabase (project milik pemilik app) ──────────
     private const val SUPABASE_URL = "https://znenlxwxpzvqlbkwffji.supabase.co"
@@ -131,9 +144,10 @@ object MotifStore {
         val id = UUID.randomUUID().toString()
         val file = File(photosDir(ctx), "$id.jpg")
         FileOutputStream(file).use { out -> bitmap.compress(Bitmap.CompressFormat.JPEG, 85, out) }
+        val (multiHash, multiSig) = multiScaleSignature(bitmap)
         val entry = MotifEntry(
             id = id, name = name.trim().ifBlank { "Tanpa Nama" },
-            hash = dHash(bitmap), colorSig = colorSignature(bitmap),
+            hash = multiHash, colorSig = multiSig,
             photoFile = file.absolutePath, addedAt = System.currentTimeMillis()
         )
         val all = loadAll(ctx).toMutableList()
@@ -201,11 +215,12 @@ object MotifStore {
                         }
                         if (!localFile.exists() || localFile.length() == 0L) continue
                         val bmp = android.graphics.BitmapFactory.decodeFile(localFile.absolutePath)
+                        val fallbackSig = if (bmp != null) multiScaleSignature(bmp).second else ""
                         all.add(
                             MotifEntry(
                                 id = id, name = o.getString("name"),
                                 hash = o.getString("hash"),
-                                colorSig = o.optString("color_sig", if (bmp != null) colorSignature(bmp) else ""),
+                                colorSig = o.optString("color_sig", fallbackSig),
                                 photoFile = localFile.absolutePath,
                                 addedAt = o.optLong("added_at", System.currentTimeMillis())
                             )
@@ -334,9 +349,10 @@ object MotifStore {
                 } ?: continue
                 val photoFile = File(photosDir(ctx), "$id.jpg")
                 FileOutputStream(photoFile).use { out -> bmp.compress(Bitmap.CompressFormat.JPEG, 85, out) }
+                val (seedHash, seedSig) = multiScaleSignature(bmp)
                 all.add(
                     MotifEntry(
-                        id = id, name = name, hash = dHash(bmp), colorSig = colorSignature(bmp),
+                        id = id, name = name, hash = seedHash, colorSig = seedSig,
                         photoFile = photoFile.absolutePath, addedAt = System.currentTimeMillis()
                     )
                 )
@@ -366,7 +382,8 @@ object MotifStore {
             val migrated = all.map { entry ->
                 try {
                     val bmp = android.graphics.BitmapFactory.decodeFile(entry.photoFile) ?: return@map entry
-                    entry.copy(hash = dHash(bmp), colorSig = colorSignature(bmp))
+                    val (mh, ms) = multiScaleSignature(bmp)
+                    entry.copy(hash = mh, colorSig = ms)
                 } catch (_: Exception) {
                     entry // foto tidak kebaca (mis. belum sempat ke-sync) — biarkan apa adanya
                 }
@@ -379,10 +396,9 @@ object MotifStore {
         }
     }
 
-    /** Cari motif paling mirip, berdasar gabungan dHash + histogram warna. */
+    /** Cari motif paling mirip, berdasar gabungan dHash + histogram warna (multi-skala). */
     fun findMatches(ctx: Context, bitmap: Bitmap, topN: Int = 3): List<Pair<MotifEntry, Int>> {
-        val queryHash = dHash(bitmap)
-        val querySig = colorSignature(bitmap)
+        val (queryHash, querySig) = multiScaleSignature(bitmap)
         return loadAll(ctx)
             .map { it to combinedDistance(queryHash, querySig, it.hash, it.colorSig) }
             .sortedBy { it.second }
@@ -394,17 +410,30 @@ object MotifStore {
         (((HASH_BITS - distance).toFloat() / HASH_BITS) * 100f).toInt().coerceIn(0, 100)
 
     /**
-     * Potong bitmap jadi persegi tepat di tengah (ambil sisi terpendek), LALU perkecil
-     * lagi ke FOCUS_FRACTION dari persegi itu supaya yang dianalisis cuma bagian tengah
-     * foto (objeknya), bukan ikut tangan/background di pinggir frame yang biasanya beda
-     * tiap kali foto diambil ulang walau objeknya sama persis.
+     * Hitung dHash + colorSignature di SEMUA skala pada FOCUS_FRACTIONS sekaligus, lalu
+     * gabungkan jadi satu string per sinyal (dipisah "|") buat disimpan di MotifEntry.
+     * Ini yang dibandingkan combinedDistance() dengan cara coba semua kombinasi skala.
      */
-    private fun centerCropSquare(bitmap: Bitmap): Bitmap {
+    private fun multiScaleSignature(bitmap: Bitmap): Pair<String, String> {
+        val hashes = FOCUS_FRACTIONS.map { dHash(bitmap, it) }
+        val sigs = FOCUS_FRACTIONS.map { colorSignature(bitmap, it) }
+        return hashes.joinToString(SCALE_SEP) to sigs.joinToString(SCALE_SEP)
+    }
+
+    /**
+     * Potong bitmap jadi persegi tepat di tengah (ambil sisi terpendek), LALU perkecil
+     * lagi ke `fraction` dari persegi itu supaya yang dianalisis cuma bagian tengah
+     * foto (objeknya), bukan ikut tangan/background di pinggir frame yang biasanya beda
+     * tiap kali foto diambil ulang walau objeknya sama persis. `fraction` sekarang jadi
+     * parameter (bukan konstanta tetap) supaya bisa dicoba di beberapa skala — lihat
+     * FOCUS_FRACTIONS & multiScaleSignature().
+     */
+    private fun centerCropSquare(bitmap: Bitmap, fraction: Float): Bitmap {
         val size = minOf(bitmap.width, bitmap.height)
         if (size <= 0) return bitmap
         val x0 = (bitmap.width - size) / 2
         val y0 = (bitmap.height - size) / 2
-        val focusSize = (size * FOCUS_FRACTION).toInt().coerceAtLeast(1)
+        val focusSize = (size * fraction).toInt().coerceAtLeast(1)
         val fx = x0 + (size - focusSize) / 2
         val fy = y0 + (size - focusSize) / 2
         return try { Bitmap.createBitmap(bitmap, fx, fy, focusSize, focusSize) } catch (_: Exception) { bitmap }
@@ -519,9 +548,9 @@ object MotifStore {
     // ── Sinyal 1: dHash (difference hash) — tekstur/pola terang-gelap ──
     // Gradien HORIZONTAL + VERTIKAL digabung (bukan cuma horizontal) supaya pola yang
     // bedanya di arah vertikal (garis/baris motif) juga ikut kebaca, bukan cuma beda kolom.
-    private fun dHash(bitmap: Bitmap): String {
+    private fun dHash(bitmap: Bitmap, fraction: Float): String {
         val n = HASH_GRID
-        val square = autoContrastAndLiftShadows(centerCropSquare(bitmap))
+        val square = autoContrastAndLiftShadows(centerCropSquare(bitmap, fraction))
         val resized = whiteBalanceCorrect(Bitmap.createScaledBitmap(square, n, n, true))
         val gray = Array(n) { IntArray(n) }
         for (y in 0 until n) for (x in 0 until n) {
@@ -555,9 +584,9 @@ object MotifStore {
     }
 
     // ── Sinyal 2: histogram warna (hue, dibobot saturasi) — tahan beda kecerahan/sudut ──
-    private fun colorSignature(bitmap: Bitmap): String {
+    private fun colorSignature(bitmap: Bitmap, fraction: Float): String {
         val w = 32; val h = 32
-        val square = autoContrastAndLiftShadows(centerCropSquare(bitmap))
+        val square = autoContrastAndLiftShadows(centerCropSquare(bitmap, fraction))
         val resized = whiteBalanceCorrect(Bitmap.createScaledBitmap(square, w, h, true))
         val buckets = FloatArray(HUE_BUCKETS)
         var total = 0f
@@ -592,14 +621,44 @@ object MotifStore {
     }
 
     /**
-     * Gabungan dua sinyal: 70% tekstur (dHash) + 30% warna (histogram).
+     * Gabungan dua sinyal: 70% tekstur (dHash) + 30% warna (histogram), per PASANGAN skala.
      * Warna dikurangi bobotnya (sebelumnya 40%) karena lebih gampang terganggu
      * oleh warna tangan/background di sekitar objek yang beda tiap foto diambil,
      * sedangkan tekstur (dHash) lebih stabil untuk objek yang benar-benar sama.
      */
-    private fun combinedDistance(hashA: String, sigA: String, hashB: String, sigB: String): Int {
+    private fun combinedDistanceAt(hashA: String, sigA: String, hashB: String, sigB: String): Int {
         val dH = hammingDistance(hashA, hashB)
         val dC = histogramDistanceScaled(sigA, sigB)
         return ((dH * 0.7f) + (dC * 0.3f)).toInt()
+    }
+
+    /**
+     * hashA/sigA/hashB/sigB adalah string MULTI-SKALA (digabung "|", lihat
+     * multiScaleSignature). Query difoto belum tentu dari jarak/zoom yang persis sama
+     * dengan foto yang tersimpan di database, jadi di sini dicoba SEMUA kombinasi
+     * skala query (i) vs skala database (j), dan diambil kombinasi yang jaraknya
+     * PALING KECIL (paling mirip) — itulah skor akhir yang dipakai.
+     *
+     * Tetap kompatibel dengan entri lama format 1-skala (sebelum migrasi selesai):
+     * split("|") pada string tanpa "|" cuma menghasilkan list berisi 1 elemen, jadi
+     * otomatis diperlakukan sebagai "1 skala saja" tanpa perlu kode khusus.
+     */
+    private fun combinedDistance(hashA: String, sigA: String, hashB: String, sigB: String): Int {
+        val hashesA = hashA.split(SCALE_SEP)
+        val sigsA = sigA.split(SCALE_SEP)
+        val hashesB = hashB.split(SCALE_SEP)
+        val sigsB = sigB.split(SCALE_SEP)
+        var best = Int.MAX_VALUE
+        for (i in hashesA.indices) {
+            val hA = hashesA[i]
+            val sA = sigsA.getOrElse(i) { "" }
+            for (j in hashesB.indices) {
+                val hB = hashesB[j]
+                val sB = sigsB.getOrElse(j) { "" }
+                val d = combinedDistanceAt(hA, sA, hB, sB)
+                if (d < best) best = d
+            }
+        }
+        return if (best == Int.MAX_VALUE) HASH_BITS else best
     }
 }
