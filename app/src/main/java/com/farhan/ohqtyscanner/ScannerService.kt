@@ -3546,13 +3546,24 @@ class ScannerService : Service() {
                     val added = MotifStore.syncFromServer(this@ScannerService)
                     val err = MotifStore.lastSyncError(this@ScannerService)
                     handler.post {
+                        // Hasil akhir dipastikan pakai DIALOG OVERLAY (bukan cuma Toast) —
+                        // Toast dari Service background sering diblokir diam-diam oleh sistem
+                        // (mis. MIUI/Xiaomi tanpa izin "tampilkan pop-up saat di background"),
+                        // jadi sinkron bisa kelihatan "nggak ada efek" padahal sebenarnya sudah
+                        // jalan. Dialog ini pakai izin "muncul di atas app lain" yang sudah
+                        // pasti ada (app ini tidak akan jalan sama sekali tanpa izin itu).
                         val msg = when {
-                            err != null -> "⚠ Sinkron gagal: $err"
-                            added > 0 -> "✅ $added motif baru ditarik dari server"
-                            else -> "✅ Server terhubung — tidak ada motif baru"
+                            err != null -> "Sinkron gagal:\n$err"
+                            added > 0 -> "$added motif baru berhasil ditarik dari server."
+                            else -> "Server terhubung dengan baik — tidak ada motif baru dari HP lain."
                         }
-                        android.widget.Toast.makeText(this@ScannerService, msg, android.widget.Toast.LENGTH_LONG).show()
-                        dismissMotifPanel(content) { showMotifPanel() } // refresh angka & status di header
+                        dismissMotifPanel(content) {
+                            showThemedInfo(
+                                title = if (err != null) "⚠ Sinkron Gagal" else "✅ Sinkron Selesai",
+                                message = msg,
+                                icon = if (err != null) IconView.Icon.RESET else IconView.Icon.CHECK
+                            )
+                        }
                     }
                 }
             },
@@ -3566,12 +3577,20 @@ class ScannerService : Service() {
                 scope.launch(Dispatchers.IO) {
                     val result = MotifStore.pushAllLocalToServer(this@ScannerService)
                     handler.post {
-                        val msg = if (result.success == result.total)
-                            "✅ Semua ${result.total} motif berhasil ter-backup ke server"
+                        // Sama seperti SINKRON SEKARANG: hasil akhir dipastikan lewat dialog
+                        // overlay, bukan cuma Toast yang bisa diblokir diam-diam oleh sistem.
+                        val ok = result.success == result.total
+                        val msg = if (ok)
+                            "Semua ${result.total} motif berhasil ter-backup ke server."
                         else
-                            "⚠ ${result.success}/${result.total} berhasil. Gagal: ${result.lastError ?: "tidak diketahui"}"
-                        android.widget.Toast.makeText(this@ScannerService, msg, android.widget.Toast.LENGTH_LONG).show()
-                        dismissMotifPanel(content) { showMotifPanel() } // refresh status di header
+                            "${result.success}/${result.total} berhasil.\nGagal: ${result.lastError ?: "tidak diketahui"}"
+                        dismissMotifPanel(content) {
+                            showThemedInfo(
+                                title = if (ok) "✅ Upload Selesai" else "⚠ Sebagian Gagal",
+                                message = msg,
+                                icon = if (ok) IconView.Icon.CHECK else IconView.Icon.BOLT
+                            )
+                        }
                     }
                 }
             },
@@ -3697,12 +3716,22 @@ class ScannerService : Service() {
                 handler.post {
                     // Kalau upload ke server gagal, bilang terus terang — jangan biarkan
                     // pengguna mengira motifnya sudah aman tersinkron padahal belum.
-                    val msg = if (err != null)
-                        "Tersimpan LOKAL: ${entry.name}\n⚠ Belum sampai server: $err"
-                    else "Tersimpan & tersinkron: ${entry.name}"
-                    android.widget.Toast.makeText(
-                        this@ScannerService, msg, if (err != null) android.widget.Toast.LENGTH_LONG else android.widget.Toast.LENGTH_SHORT
-                    ).show()
+                    // Dipakai dialog overlay (bukan Toast) supaya pesan SELALU kelihatan —
+                    // Toast dari Service background bisa diblokir diam-diam oleh sistem
+                    // (mis. MIUI/Xiaomi), dan pesan ini penting (status sinkron server).
+                    if (err != null) {
+                        showThemedInfo(
+                            title = "⚠ Belum Sampai Server",
+                            message = "Tersimpan LOKAL: ${entry.name}\n\nBelum sampai server: $err",
+                            icon = IconView.Icon.BOLT
+                        )
+                    } else {
+                        showThemedInfo(
+                            title = "✅ Tersimpan & Tersinkron",
+                            message = entry.name,
+                            icon = IconView.Icon.CHECK
+                        )
+                    }
                 }
             }
         }
