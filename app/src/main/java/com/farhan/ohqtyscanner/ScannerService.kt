@@ -3856,7 +3856,7 @@ class ScannerService : Service() {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
             }
-            fun photoColumn(label: String, bitmap: android.graphics.Bitmap?): LinearLayout =
+            fun photoColumn(label: String, bitmap: android.graphics.Bitmap?, onZoom: () -> Unit): LinearLayout =
                 LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL
                     gravity = Gravity.CENTER_HORIZONTAL
@@ -3873,6 +3873,7 @@ class ScannerService : Service() {
                         box.addView(IconView(this@ScannerService, IconView.Icon.LAYERS, Ui.alpha(pal.accent, 150)),
                             FrameLayout.LayoutParams(dp(28), dp(28), Gravity.CENTER))
                     }
+                    box.setOnClickListener { it.haptic(); onZoom() }
                     addView(box, LinearLayout.LayoutParams(thumbPx, thumbPx))
                     addView(TextView(this@ScannerService).apply {
                         text = label; textSize = 9.5f; gravity = Gravity.CENTER
@@ -3881,7 +3882,7 @@ class ScannerService : Service() {
                         setPadding(0, dp(6), 0, 0)
                     })
                 }
-            photoRow.addView(photoColumn("HASIL SCAN", queryBmp))
+            photoRow.addView(photoColumn("HASIL SCAN", queryBmp) { showPhotoZoom(queryBmp, "Hasil scan") })
             photoRow.addView(TextView(this).apply {
                 text = "VS"; textSize = 11f
                 setTextColor(Ui.alpha(pal.accent, 170))
@@ -3889,7 +3890,7 @@ class ScannerService : Service() {
                 layoutParams = LinearLayout.LayoutParams(-2, -2).also { it.leftMargin = dp(8); it.rightMargin = dp(8) }
             })
             val matchThumb = decodeSampledBitmap(best.first.photoFile, thumbPx, thumbPx)
-            photoRow.addView(photoColumn(best.first.name.uppercase(Locale.US), matchThumb))
+            photoRow.addView(photoColumn(best.first.name.uppercase(Locale.US), matchThumb) { zoomMotifPhoto(best.first) })
             col.addView(photoRow)
 
             // ── Persentase kemiripan ──────────────────────────────────────
@@ -3925,6 +3926,7 @@ class ScannerService : Service() {
                     row.addView(ImageView(this).apply {
                         scaleType = ImageView.ScaleType.CENTER_CROP
                         setImageBitmap(decodeSampledBitmap(m.photoFile, dp(48), dp(48)))
+                        setOnClickListener { it.haptic(); zoomMotifPhoto(m) }
                     }, LinearLayout.LayoutParams(dp(48), dp(48)).also { it.marginEnd = dp(10) })
                     col.addView(row)
                     row.addView(TextView(this).apply {
@@ -3935,7 +3937,13 @@ class ScannerService : Service() {
                     })
                 }
             }
-            col
+            val maxH = (resources.displayMetrics.heightPixels * 0.62).toInt()
+            object : ScrollView(this) {
+                override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                    super.onMeasure(widthMeasureSpec,
+                        android.view.View.MeasureSpec.makeMeasureSpec(maxH, android.view.View.MeasureSpec.AT_MOST))
+                }
+            }.apply { addView(col) }
         }
 
         // Kalau dua kandidat teratas hampir seri, jangan klaim ditemukan.
@@ -3949,6 +3957,40 @@ class ScannerService : Service() {
             body = body,
             actions = listOf(DialogAction("OK", style = 1))
         )
+    }
+
+    /** Tampilkan foto selayar penuh di atas dialog; tombol TUTUP untuk kembali. */
+    private fun showPhotoZoom(bmp: android.graphics.Bitmap, label: String) {
+        val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        root.addView(ZoomView(this, bmp), FrameLayout.LayoutParams(-1, -1))
+        root.addView(TextView(this).apply {
+            text = "$label  •  cubit / ketuk 2x untuk zoom"
+            textSize = 12f; gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setPadding(dp(12), dp(40), dp(12), dp(8))
+        }, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
+        root.addView(TextView(this).apply {
+            text = "TUTUP"
+            textSize = 14f; gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            background = Ui.rect(Color.argb(170, 40, 40, 40), dp(12).toFloat())
+            setPadding(dp(32), dp(14), dp(32), dp(14))
+            setOnClickListener { try { wm.removeView(root) } catch (_: Exception) {} }
+        }, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).also { it.bottomMargin = dp(48) })
+        val type = if (Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                   else WindowManager.LayoutParams.TYPE_PHONE
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT, type,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
+            PixelFormat.TRANSLUCENT
+        )
+        try { wm.addView(root, params) } catch (_: Exception) {}
+    }
+
+    /** Muat foto dari database dalam ukuran asli, lalu perbesar. */
+    private fun zoomMotifPhoto(entry: MotifEntry) {
+        val full = android.graphics.BitmapFactory.decodeFile(entry.photoFile) ?: return
+        showPhotoZoom(full, entry.name)
     }
 
     /** Daftar motif di database — tampil dengan thumbnail foto, tap salah satu untuk hapus. */
@@ -4007,6 +4049,7 @@ class ScannerService : Service() {
                     FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER)
                 )
             }
+            thumbBox.setOnClickListener { it.haptic(); zoomMotifPhoto(entry) }
             row.addView(thumbBox, LinearLayout.LayoutParams(thumbPx, thumbPx))
 
             val col = LinearLayout(this).apply {
@@ -4074,7 +4117,7 @@ class ScannerService : Service() {
         themedDialogWindow(
             title = "Database Motif (${all.size})",
             icon = IconView.Icon.LAYERS,
-            message = "Tap salah satu untuk hapus.",
+            message = "Ketuk gambar untuk memperbesar, ketuk nama untuk hapus.",
             widthDp = 320,
             body = { dismiss -> closeDialog = dismiss; scroll },
             actions = listOf(DialogAction("Tutup", style = 0))
