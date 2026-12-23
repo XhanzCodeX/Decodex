@@ -164,6 +164,59 @@ object MotifStore {
             }
         }
 
+    // Id yang namanya sudah diganti di HP ini tapi belum berhasil diganti di server.
+    private const val KEY_RENAME_PENDING = "rename_pending_ids"
+    private fun renamePending(ctx: Context): Set<String> =
+        prefs(ctx).getStringSet(KEY_RENAME_PENDING, emptySet()).orEmpty()
+
+    /** Ganti kode motif untuk semua foto yang memakai kode lama, di HP ini dan di server. */
+    fun renameMotif(ctx: Context, oldName: String, newName: String) {
+        val changed = synchronized(lock) {
+            val all = loadAll(ctx)
+            val ids = all.filter { it.name.trim().equals(oldName.trim(), ignoreCase = true) }.map { it.id }.toSet()
+            saveAll(ctx, all.map { if (it.id in ids) it.copy(name = newName) else it })
+            ids
+        }
+        val failed = mutableSetOf<String>()
+        var error: String? = null
+        for (id in changed) {
+            try {
+                val body = JSONObject().put("name", newName).toString()
+                    .toRequestBody("application/json".toMediaType())
+                val request = Request.Builder()
+                    .url("$SUPABASE_URL/rest/v1/motifs?id=eq.$id")
+                    .addHeader("apikey", SUPABASE_KEY)
+                    .addHeader("Prefer", "return=representation")
+                    .patch(body)
+                    .build()
+                val updated = http.newCall(request).execute().use {
+                    it.requireSuccessful("Ganti kode motif")
+                    JSONArray(it.body?.string() ?: "[]").length() > 0
+                }
+                if (!updated && id in syncedIds(ctx)) {
+                    failed.add(id)
+                    error = "Kode di server belum berubah. Cek izin update (RLS) Supabase."
+                }
+            } catch (e: Exception) {
+                failed.add(id)
+                error = e.message
+            }
+        }
+        prefs(ctx).edit().putStringSet(KEY_RENAME_PENDING, renamePending(ctx) - changed + failed).apply()
+        setLastSyncError(ctx, error)
+    }
+
+    /** Terapkan kode yang diganti dari HP lain. */
+    private fun applyServerNames(ctx: Context, names: Map<String, String>) = synchronized(lock) {
+        val pending = renamePending(ctx)
+        val all = loadAll(ctx)
+        val updated = all.map {
+            val name = names[it.id]
+            if (!name.isNullOrBlank() && it.id !in pending) it.copy(name = name) else it
+        }
+        if (updated != all) saveAll(ctx, updated)
+    }
+
     private const val KEY_LAST_SYNC_ERROR = "last_sync_error"
 
     /** Pesan error sinkron terakhir (upload/download/delete), buat ditampilkan ke pengguna. Null = baik-baik saja. */
@@ -254,6 +307,10 @@ object MotifStore {
                 // Daftar kosong / terpotong (batas 1000 baris) jangan dipakai untuk menghapus.
                 if (arr.length() in 1..999) removeDeletedElsewhere(ctx, knownBefore, serverIds)
                 markSynced(ctx, serverIds)
+                applyServerNames(ctx, (0 until arr.length()).associate {
+                    val row = arr.getJSONObject(it)
+                    row.getString("id") to row.optString("name")
+                })
                 for (i in 0 until arr.length()) {
                     val o = arr.getJSONObject(i)
                     val id = o.getString("id")

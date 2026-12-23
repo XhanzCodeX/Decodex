@@ -3861,6 +3861,15 @@ class ScannerService : Service() {
                     )
                     return@closeThen
                 }
+                // Di bawah 40% dianggap tidak ada di database.
+                if (MotifStore.similarityPercent(matches.first().second) < 40) {
+                    showThemedInfo(
+                        title = "Motif Tidak Ditemukan",
+                        message = "Belum ada motif seperti ini di database.",
+                        icon = IconView.Icon.BOLT
+                    )
+                    return@closeThen
+                }
                 showMotifMatchResultWithPhotos(bmp, matches)
                 android.widget.Toast.makeText(this@ScannerService, "✅ Scan selesai", android.widget.Toast.LENGTH_SHORT).show()
                 }
@@ -4123,8 +4132,7 @@ class ScannerService : Service() {
             )
 
             row.pressable(0.97f)
-            row.setOnClickListener {
-                it.haptic()
+            val confirmDelete = {
                 showThemedConfirm(
                     title = "Hapus Motif?",
                     message = "Hapus \"${entry.name}\" dari database?",
@@ -4144,6 +4152,37 @@ class ScannerService : Service() {
                         }
                     }
                 }
+            }
+            row.setOnClickListener {
+                it.haptic()
+                themedDialogWindow(
+                    title = entry.name,
+                    icon = IconView.Icon.LAYERS,
+                    message = "Ganti kode berlaku untuk semua foto dengan kode ini.",
+                    actions = listOf(
+                        DialogAction("Batal", style = 0),
+                        DialogAction("Hapus", style = 2, action = { confirmDelete() }),
+                        DialogAction("Ganti Kode", style = 1, action = {
+                            showThemedInput(
+                                title = "Ganti Kode Motif",
+                                hint = "Kode baru untuk ${entry.name}",
+                                icon = IconView.Icon.BOLT
+                            ) { typed ->
+                                val newName = typed.trim()
+                                if (newName.isNotEmpty()) scope.launch(Dispatchers.IO) {
+                                    MotifStore.renameMotif(this@ScannerService, entry.name, newName)
+                                    val err = MotifStore.lastSyncError(this@ScannerService)
+                                    handler.post {
+                                        closeDialog?.invoke {
+                                            showMotifDatabaseDialog()
+                                            if (err != null) showThemedInfo(title = "⚠ Server", message = err, icon = IconView.Icon.BOLT)
+                                        }
+                                    }
+                                }
+                            }
+                        })
+                    )
+                )
             }
 
             list.addView(row)
@@ -4165,7 +4204,7 @@ class ScannerService : Service() {
         themedDialogWindow(
             title = "Database Motif (${all.size})",
             icon = IconView.Icon.LAYERS,
-            message = "Ketuk gambar untuk memperbesar, ketuk nama untuk hapus.",
+            message = "Ketuk gambar untuk memperbesar, ketuk nama untuk ganti kode atau hapus.",
             widthDp = 320,
             body = { dismiss -> closeDialog = dismiss; scroll },
             actions = listOf(DialogAction("Tutup", style = 0))
