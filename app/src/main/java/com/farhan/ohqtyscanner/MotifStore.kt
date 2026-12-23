@@ -430,26 +430,39 @@ object MotifStore {
     }
 
     /** Cari motif paling mirip, berdasar kemiripan image embedding. */
+    /** Satu cara "melihat" foto scan: potongan tengah dengan ukuran tertentu. */
+    private class ScanView(val vectors: List<FloatArray>, val color: DoubleArray, val solid: Boolean)
+
     fun findMatches(ctx: Context, bitmap: Bitmap, topN: Int = 3): List<Pair<MotifEntry, Int>> {
-        // Motif bisa difoto miring/terbalik, jadi foto scan dicoba di 4 arah.
-        val queries = listOf(0, 90, 180, 270).flatMap { parse(embed(ctx, rotate(bitmap, it))) }
-        val queryColor = meanLab(bitmap)
-        val querySolid = isSolid(bitmap)
+        // Sampel kecil yang dipegang tangan cuma mengisi sebagian foto, jadi selain foto
+        // utuh dicoba juga potongan tengahnya. Tiap potongan dicoba di 4 arah.
+        val views = listOf(1f, 0.7f, 0.55f, 0.35f).map { fraction ->
+            val side = (minOf(bitmap.width, bitmap.height) * fraction).toInt().coerceAtLeast(1)
+            val crop = if (fraction == 1f) bitmap else Bitmap.createBitmap(
+                bitmap, (bitmap.width - side) / 2, (bitmap.height - side) / 2, side, side
+            )
+            ScanView(
+                listOf(0, 90, 180, 270).flatMap { parse(embed(ctx, rotate(crop, it), withCenter = false)) },
+                meanLab(crop),
+                isSolid(crop)
+            )
+        }
         return loadAll(ctx)
             .map { m ->
                 val refs = parse(m.hash)
-                val best = queries.maxOf { q -> refs.maxOfOrNull { cosine(q, it) } ?: 0f }
-                val patternGap = 1f - best.coerceIn(0f, 1f)
                 val photo = android.graphics.BitmapFactory.decodeFile(m.photoFile)
-                    ?: return@map m to (patternGap * 1000).toInt()
-                val refSolid = isSolid(photo)
-                val color = colorDistance(queryColor, meanLab(photo), bothSolid = querySolid && refSolid)
-                val gap = when {
-                    // Warna polos: tidak ada pola untuk dibandingkan, nilai dari warnanya saja.
-                    querySolid && refSolid -> color * 0.04f
-                    // Embedding kuat di pola tapi lemah di warna (toleransi 3 untuk pengaruh lampu).
-                    else -> patternGap + (color - 3f).coerceAtLeast(0f) * 0.025f +
-                        if (querySolid != refSolid) 0.2f else 0f
+                val refColor = photo?.let { meanLab(it) }
+                val refSolid = photo?.let { isSolid(it) } ?: false
+                val gap = views.minOf { v ->
+                    val best = v.vectors.maxOfOrNull { q -> refs.maxOfOrNull { cosine(q, it) } ?: 0f } ?: 0f
+                    val patternGap = 1f - best.coerceIn(0f, 1f)
+                    if (refColor == null) return@minOf patternGap
+                    val color = colorDistance(v.color, refColor, bothSolid = v.solid && refSolid)
+                    // Warna polos: nilai dari warnanya saja. Selain itu pola dulu, warna
+                    // mengurangi skor di atas toleransi 3 (pengaruh lampu).
+                    if (v.solid && refSolid) color * 0.04f
+                    else patternGap + (color - 3f).coerceAtLeast(0f) * 0.025f +
+                        (if (v.solid != refSolid) 0.2f else 0f)
                 }
                 m to (gap.coerceAtMost(1f) * 1000).toInt()
             }
@@ -534,10 +547,10 @@ object MotifStore {
 
     /** Embedding foto utuh + bagian tengahnya, disimpan sebagai "a,b,c|d,e,f". */
     @Synchronized
-    private fun embed(ctx: Context, bitmap: Bitmap): String {
+    private fun embed(ctx: Context, bitmap: Bitmap, withCenter: Boolean = true): String {
         val side = (minOf(bitmap.width, bitmap.height) * 0.7f).toInt().coerceAtLeast(1)
         val center = Bitmap.createBitmap(bitmap, (bitmap.width - side) / 2, (bitmap.height - side) / 2, side, side)
-        return listOf(bitmap, center).joinToString("|") { bmp ->
+        return (if (withCenter) listOf(bitmap, center) else listOf(bitmap)).joinToString("|") { bmp ->
             val argb = bmp.copy(Bitmap.Config.ARGB_8888, false)
             embedder(ctx).embed(BitmapImageBuilder(argb).build())
                 .embeddingResult().embeddings()[0].floatEmbedding().joinToString(",")
