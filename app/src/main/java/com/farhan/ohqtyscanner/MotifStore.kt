@@ -431,7 +431,10 @@ object MotifStore {
 
     /** Cari motif paling mirip, berdasar kemiripan image embedding. */
     /** Satu cara "melihat" foto scan: potongan tengah dengan ukuran tertentu. */
-    private class ScanView(val vectors: List<FloatArray>, val color: DoubleArray, val solid: Boolean)
+    private const val SOLID_BELOW = 1.0
+    private const val PATTERN_ABOVE = 2.2
+
+    private class ScanView(val vectors: List<FloatArray>, val color: DoubleArray, val texture: Double)
 
     fun findMatches(ctx: Context, bitmap: Bitmap, topN: Int = 3): List<Pair<MotifEntry, Int>> {
         // Sampel kecil yang dipegang tangan cuma mengisi sebagian foto, jadi selain foto
@@ -444,7 +447,7 @@ object MotifStore {
             ScanView(
                 listOf(0, 90, 180, 270).flatMap { parse(embed(ctx, rotate(crop, it), withCenter = false)) },
                 meanLab(crop),
-                isSolid(crop)
+                texture(crop)
             )
         }
         return loadAll(ctx)
@@ -452,17 +455,22 @@ object MotifStore {
                 val refs = parse(m.hash)
                 val photo = android.graphics.BitmapFactory.decodeFile(m.photoFile)
                 val refColor = photo?.let { meanLab(it) }
-                val refSolid = photo?.let { isSolid(it) } ?: false
+                val refTexture = photo?.let { texture(it) } ?: 0.0
                 val gap = views.minOf { v ->
                     val best = v.vectors.maxOfOrNull { q -> refs.maxOfOrNull { cosine(q, it) } ?: 0f } ?: 0f
                     val patternGap = 1f - best.coerceIn(0f, 1f)
                     if (refColor == null) return@minOf patternGap
-                    val color = colorDistance(v.color, refColor, bothSolid = v.solid && refSolid)
+                    val bothSolid = v.texture < SOLID_BELOW && refTexture < SOLID_BELOW
+                    // Potongan "polos lawan bermotif" hanya kalau bedanya jelas. Satu batas
+                    // saja membuat foto yang sama bisa jatuh di dua sisi dan kehilangan 20%.
+                    val mismatch = minOf(v.texture, refTexture) < SOLID_BELOW &&
+                        maxOf(v.texture, refTexture) > PATTERN_ABOVE
+                    val color = colorDistance(v.color, refColor, bothSolid)
                     // Warna polos: nilai dari warnanya saja. Selain itu pola dulu, warna
                     // mengurangi skor di atas toleransi 3 (pengaruh lampu).
-                    if (v.solid && refSolid) color * 0.04f
+                    if (bothSolid) color * 0.04f
                     else patternGap + (color - 3f).coerceAtLeast(0f) * 0.025f +
-                        (if (v.solid != refSolid) 0.2f else 0f)
+                        (if (mismatch) 0.2f else 0f)
                 }
                 m to (gap.coerceAtMost(1f) * 1000).toInt()
             }
@@ -490,11 +498,11 @@ object MotifStore {
     }
 
     /**
-     * Polos = piksel bersebelahan hampir sama. Dipakai beda antar tetangga (bukan sebaran
+     * Tingkat tekstur: mendekati 0 = polos (piksel bersebelahan hampir sama). Dipakai beda antar tetangga (bukan sebaran
      * seluruh foto) supaya bayangan/gradasi lampu tidak membuat warna polos dianggap bermotif.
      * Terukur: serat kayu 2,7-3,3; polos mendekati 0.
      */
-    private fun isSolid(bitmap: Bitmap): Boolean {
+    private fun texture(bitmap: Bitmap): Double {
         val side = (minOf(bitmap.width, bitmap.height) * 0.7f).toInt().coerceAtLeast(1)
         val center = Bitmap.createBitmap(bitmap, (bitmap.width - side) / 2, (bitmap.height - side) / 2, side, side)
         val small = smoothDownscale(center, 64, 64)
@@ -506,7 +514,7 @@ object MotifStore {
             val i = y * 64 + x
             diff += kotlin.math.abs(gray[i] - gray[i + 1]) + kotlin.math.abs(gray[i] - gray[i + 64])
         }
-        return diff / (63 * 63 * 2) < 1.5
+        return diff / (63 * 63 * 2)
     }
 
     private fun rotate(bitmap: Bitmap, degrees: Int): Bitmap {
