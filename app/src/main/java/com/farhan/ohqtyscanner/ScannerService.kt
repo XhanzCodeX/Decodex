@@ -3238,7 +3238,7 @@ class ScannerService : Service() {
             setLineSpacing(0f, 1.15f)
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f).also { it.marginStart = dp(12) }
         })
-        card.addView(headerRow)
+        if (title.isNotEmpty()) card.addView(headerRow)
 
         if (message != null) {
             card.addView(TextView(this).apply {
@@ -3753,9 +3753,9 @@ class ScannerService : Service() {
                     }
                 }
             } catch (e: OutOfMemoryError) {
-                handler.post { android.widget.Toast.makeText(this@ScannerService, "Memori HP tidak cukup untuk foto ini, coba foto ulang.", android.widget.Toast.LENGTH_LONG).show() }
+                handler.post { showThemedInfo(title = "❌ Gagal Memuat Foto", message = "Memori HP tidak cukup, coba foto ulang.", icon = IconView.Icon.BOLT) }
             } catch (e: Exception) {
-                handler.post { android.widget.Toast.makeText(this@ScannerService, "Gagal memuat foto: ${e.message}", android.widget.Toast.LENGTH_SHORT).show() }
+                handler.post { showThemedInfo(title = "❌ Gagal Memuat Foto", message = "${e.message}", icon = IconView.Icon.BOLT) }
             }
         }
     }
@@ -3829,23 +3829,41 @@ class ScannerService : Service() {
 
     /** Cocokkan foto ke database lokal (hamming distance), tampilkan hasil terbaik. */
     private fun showMotifMatchResult(bmp: android.graphics.Bitmap) {
+        var closeLoading: (((() -> Unit)?) -> Unit)? = null
+        themedDialogWindow(
+            title = "Memindai Motif…",
+            icon = IconView.Icon.SPARKLE,
+            message = "Tunggu sebentar.",
+            widthDp = 260,
+            body = { dismiss -> closeLoading = dismiss; android.widget.ProgressBar(this) }
+        )
+        fun closeThen(next: () -> Unit) {
+            val close = closeLoading
+            if (close != null) close(next) else next()
+        }
+
         scope.launch(Dispatchers.IO) {
             val matches = try {
                 MotifStore.findMatches(this@ScannerService, bmp, topN = 5)
-            } catch (e: Exception) {
-                handler.post { showThemedInfo(title = "Scan Gagal", message = "${e.message}", icon = IconView.Icon.BOLT) }
+            } catch (e: Throwable) { // termasuk kehabisan memori, supaya pop-up tidak menggantung
+                handler.post {
+                    closeThen { showThemedInfo(title = "❌ Scan Gagal", message = e.message ?: "Coba foto ulang.", icon = IconView.Icon.BOLT) }
+                }
                 return@launch
             }
             handler.post {
+                closeThen closeThen@{
                 if (matches.isEmpty()) {
                     showThemedInfo(
                         title = "Belum Ada Database",
                         message = "Database motif masih kosong. Tambahkan motif dulu lewat \"Tambah Motif ke Database\".",
                         icon = IconView.Icon.LAYERS
                     )
-                    return@post
+                    return@closeThen
                 }
                 showMotifMatchResultWithPhotos(bmp, matches)
+                android.widget.Toast.makeText(this@ScannerService, "✅ Scan selesai", android.widget.Toast.LENGTH_SHORT).show()
+                }
             }
         }
     }
@@ -3911,7 +3929,7 @@ class ScannerService : Service() {
 
             // ── Persentase kemiripan ──────────────────────────────────────
             col.addView(TextView(this).apply {
-                text = if (bestPct >= 60) best.first.name else "Terdekat: ${best.first.name}"
+                text = "Ini Motif ${best.first.name}"
                 textSize = 16f; gravity = Gravity.CENTER
                 setTextColor(pal.accent)
                 typeface = android.graphics.Typeface.create("monospace", android.graphics.Typeface.BOLD)
@@ -3946,7 +3964,7 @@ class ScannerService : Service() {
                     }, LinearLayout.LayoutParams(dp(48), dp(48)).also { it.marginEnd = dp(10) })
                     col.addView(row)
                     row.addView(TextView(this).apply {
-                        text = m.name
+                        text = "${m.name}  (${MotifStore.similarityPercent(dist)}%)"
                         textSize = 11.5f
                         setTextColor(Ui.alpha(pal.text, 190))
                         setPadding(0, dp(2), 0, dp(2))
@@ -3962,17 +3980,8 @@ class ScannerService : Service() {
             }.apply { addView(col) }
         }
 
-        // Yakin: skornya tinggi, atau cukup tinggi dan jauh di atas motif berikutnya.
-        val lead = if (matches.size < 2) 0 else bestPct - MotifStore.similarityPercent(matches[1].second)
-        val sure = (bestPct >= 90 && (matches.size < 2 || lead >= 4)) || (bestPct >= 60 && lead >= 15)
-
         themedDialogWindow(
-            title = when {
-                sure -> "✅ Ini Motif ${best.first.name}"
-                bestPct >= 60 -> "Mungkin ${best.first.name} — Cek Gambar"
-                else -> "Tidak Ada yang Cocok"
-            },
-            icon = if (sure) IconView.Icon.CHECK else IconView.Icon.SPARKLE,
+            title = "",
             widthDp = 300,
             body = body,
             actions = listOf(DialogAction("OK", style = 1))
