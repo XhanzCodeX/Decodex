@@ -6,6 +6,9 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import com.google.mediapipe.framework.image.BitmapImageBuilder
+import com.google.mediapipe.tasks.core.BaseOptions
+import com.google.mediapipe.tasks.vision.imageembedder.ImageEmbedder
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -83,59 +86,18 @@ object MotifStore {
     // jangan pakai rata-rata broad kayak ini — butuh pendekatan yang cuma menghukum
     // kombinasi TERISOLASI (gak ada pasangan lain di sekitarnya yang ikut rendah), bukan
     // menghukum semua kandidat rata.
-    // v10: ditambah ROTASI (0/90/180/270 derajat) ke tiap kombinasi skala/geseran yang
-    // sudah ada — sebelumnya dHash cuma tahan beda JARAK (skala, v6) dan beda POSISI
-    // (geser, v7), tapi kalau foto kedua diambil dengan HP/objek berputar (mis. serat
-    // kayu jadi kebaca HORIZONTAL padahal di database VERTIKAL — sangat umum kalau motret
-    // sambil pegang benda di tangan), gradien dHash horizontal/vertikal sama sekali tidak
-    // align walau motifnya identik, dan combinedDistance jadi membandingkan 2 orientasi
-    // berbeda lalu menyimpulkan motifnya beda jauh (lihat kasus "4% MIRIP" padahal motifnya
-    // sama). Sekarang bitmap dirotasi ke 4 orientasi dulu (lihat rotateBitmap), tiap
-    // orientasi dicoba dengan semua skala/geseran yang sudah ada, dan combinedDistance
-    // tetap mengambil kombinasi PALING MIRIP dari semuanya (sekarang termasuk lintas
-    // rotasi) — jadi foto yang framing-nya miring/diputar dari foto database tetap ketemu.
-    private const val ALGO_VERSION = 10
+    // v10: pengecilan foto bertahap (anti-aliasing), scan dicoba di 4 rotasi, dan hash
+    // dari server tidak dipakai lagi (selalu dihitung ulang dari foto).
+    private const val ALGO_VERSION = 12 // v12: potongan persegi. v11: image embedding (MediaPipe MobileNetV3)
     private const val KEY_ALGO_VERSION = "hash_algo_version"
-    // dHash gabungan: gradien horizontal + vertikal dari grid 16x16 (240 bit + 240 bit).
-    // Grid lebih rapat dari sebelumnya (12x12 → v8) supaya detail tekstur halus (mis.
-    // serat kayu, anyaman rapat) lebih kebeda antar motif yang mirip tapi beda. Bagian
-    // ini TIDAK ikut dibatalkan — grid lebih rapat tidak bikin kecocokan asli turun
-    // (beda dengan rata-rata di atas), cuma menambah detail yang kebaca.
-    private const val HASH_GRID = 16
-    private const val HASH_BITS = (HASH_GRID - 1) * HASH_GRID * 2 // = 480
     private const val ASSET_DIR = "motifs"
     private const val ASSET_MANIFEST = "motifs/motifs.json"
-    private const val HUE_BUCKETS = 16
-    // Setelah di-crop jadi persegi, ambil cuma bagian TENGAH ini (fraksi dari sisi
-    // persegi) buat dianalisis. Tujuannya: foto yang sama difoto 2x biasanya beda di
-    // tangan/background di pinggir frame, bukan di objeknya sendiri — kalau pinggiran
-    // itu ikut dianalisis, bedanya bisa mendominasi hash padahal objeknya identik.
-    // v6: BUKAN cuma satu fraksi tetap lagi — dicoba BEBERAPA skala (dari yang mepet
-    // banget 0.45 sampai hampir seluruh frame 0.95) supaya foto yang diambil agak jauh
-    // atau agak dekat dari foto pembanding tetap bisa ketemu skala yang "pas" saat
-    // dicocokkan (lihat multiScaleSignature + combinedDistance).
-    private val FOCUS_FRACTIONS = floatArrayOf(0.45f, 0.55f, 0.65f, 0.75f, 0.85f, 0.95f)
-    // v7: geseran crop (fraksi dari sisa ruang/margin di luar area fokus), dicoba di
-    // SATU skala tengah (0.65) supaya jumlah kombinasi tidak meledak — cukup buat
-    // menangkap kasus foto yang posisinya geser dikit, tanpa bikin hitungan jadi berat.
-    private val SHIFT_FRACTIONS = floatArrayOf(-0.6f, -0.3f, 0.3f, 0.6f)
-    private const val SHIFT_SCALE = 0.65f
-    // v10: 4 rotasi yang dicoba per foto (lihat rotateBitmap). 0° = orientasi asli foto,
-    // sisanya menangkap kasus HP/objek diputar relatif terhadap foto database.
-    private val ROTATIONS = intArrayOf(0, 90, 180, 270)
-    // Semua (fraksi-skala, geser-x, geser-y) yang dicoba saat menghitung hash satu foto:
-    // 6 skala tanpa geser + geser kiri/kanan + geser atas/bawah di skala tengah = 14 varian.
-    private val SIGNATURE_VARIANTS: List<Triple<Float, Float, Float>> = buildList {
-        FOCUS_FRACTIONS.forEach { f -> add(Triple(f, 0f, 0f)) }
-        SHIFT_FRACTIONS.forEach { dx -> add(Triple(SHIFT_SCALE, dx, 0f)) }
-        SHIFT_FRACTIONS.forEach { dy -> add(Triple(SHIFT_SCALE, 0f, dy)) }
-    }
-    private const val SCALE_SEP = "|"
-
     // ── Konfigurasi server Supabase (project milik pemilik app) ──────────
     private const val SUPABASE_URL = "https://znenlxwxpzvqlbkwffji.supabase.co"
     private const val SUPABASE_KEY = "sb_publishable_jSOq7NOeLHLqFKKpulRhpA_wQ7Wmogf"
     private const val BUCKET = "motif-photos"
+
+    private val lock = Any() // jaga baca-ubah-simpan database dari thread berbeda
 
     private val http = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -177,6 +139,31 @@ object MotifStore {
         prefs(ctx).edit().putString(KEY_INDEX, arr.toString()).apply()
     }
 
+    // Id motif yang dihapus di HP ini, supaya sinkron tidak memunculkannya lagi
+    // kalau penghapusan di server gagal.
+    private const val KEY_DELETED = "deleted_ids"
+    private fun deletedIds(ctx: Context): Set<String> =
+        prefs(ctx).getStringSet(KEY_DELETED, emptySet()).orEmpty()
+
+    // Id yang pernah ada di server. Kalau kemudian hilang dari server, berarti dihapus
+    // dari HP lain, jadi ikut dihapus di sini. Motif yang belum pernah terupload aman.
+    private const val KEY_SYNCED = "synced_ids"
+    private fun syncedIds(ctx: Context): Set<String> =
+        prefs(ctx).getStringSet(KEY_SYNCED, emptySet()).orEmpty()
+    private fun markSynced(ctx: Context, ids: Collection<String>) = synchronized(lock) {
+        prefs(ctx).edit().putStringSet(KEY_SYNCED, syncedIds(ctx) + ids).apply()
+    }
+
+    private fun removeDeletedElsewhere(ctx: Context, knownBefore: Set<String>, serverIds: Set<String>) =
+        synchronized(lock) {
+            val all = loadAll(ctx)
+            val gone = all.filter { it.id in knownBefore && it.id !in serverIds }
+            if (gone.isNotEmpty()) {
+                gone.forEach { try { File(it.photoFile).delete() } catch (_: Exception) {} }
+                saveAll(ctx, all - gone.toSet())
+            }
+        }
+
     private const val KEY_LAST_SYNC_ERROR = "last_sync_error"
 
     /** Pesan error sinkron terakhir (upload/download/delete), buat ditampilkan ke pengguna. Null = baik-baik saja. */
@@ -198,18 +185,17 @@ object MotifStore {
     fun addMotif(ctx: Context, name: String, bitmap: Bitmap): MotifEntry {
         val id = UUID.randomUUID().toString()
         val file = File(photosDir(ctx), "$id.jpg")
-        FileOutputStream(file).use { out -> bitmap.compress(Bitmap.CompressFormat.JPEG, 85, out) }
-        val (multiHash, multiSig) = multiScaleSignature(bitmap)
+        FileOutputStream(file).use { out -> bitmap.compress(Bitmap.CompressFormat.JPEG, 93, out) }
+        val (multiHash, multiSig) = embed(ctx, bitmap) to ""
         val entry = MotifEntry(
             id = id, name = name.trim().ifBlank { "Tanpa Nama" },
             hash = multiHash, colorSig = multiSig,
             photoFile = file.absolutePath, addedAt = System.currentTimeMillis()
         )
-        val all = loadAll(ctx).toMutableList()
-        all.add(entry)
-        saveAll(ctx, all)
+        synchronized(lock) { saveAll(ctx, loadAll(ctx) + entry) }
         try {
             uploadToServer(entry, file)
+            markSynced(ctx, listOf(entry.id))
             setLastSyncError(ctx, null)
         } catch (e: Exception) {
             // Tersimpan lokal tetap aman, tapi TIDAK ada di server — kalau HP ini
@@ -219,13 +205,48 @@ object MotifStore {
         return entry
     }
 
+    /** Rename on the server first; do not claim success if Supabase rejects it. */
+    fun renameMotif(ctx: Context, id: String, newName: String): String? {
+        val name = newName.trim()
+        if (name.isEmpty()) return "Kode motif tidak boleh kosong."
+        val entry = loadAll(ctx).find { it.id == id } ?: return "Motif tidak ditemukan."
+        return try {
+            if (id in syncedIds(ctx)) {
+                val json = JSONObject().put("name", name)
+                val req = Request.Builder()
+                    .url("$SUPABASE_URL/rest/v1/motifs?id=eq.$id")
+                    .addHeader("apikey", SUPABASE_KEY)
+                    .addHeader("Prefer", "return=representation")
+                    .patch(json.toString().toRequestBody("application/json".toMediaType()))
+                    .build()
+                http.newCall(req).execute().use { resp ->
+                    resp.requireSuccessful("Ubah nama motif")
+                    val rows = JSONArray(resp.body?.string().orEmpty())
+                    if (rows.length() == 0) throw java.io.IOException("Server tidak mengizinkan perubahan motif.")
+                }
+            }
+            synchronized(lock) {
+                saveAll(ctx, loadAll(ctx).map { if (it.id == entry.id) it.copy(name = name) else it })
+            }
+            null
+        } catch (e: Exception) { "Gagal mengubah kode: ${e.message}" }
+    }
+
     fun deleteMotif(ctx: Context, id: String) {
-        val all = loadAll(ctx).toMutableList()
-        val target = all.find { it.id == id } ?: return
-        try { File(target.photoFile).delete() } catch (_: Exception) {}
-        all.remove(target)
-        saveAll(ctx, all)
-        try { deleteFromServer(id); setLastSyncError(ctx, null) } catch (e: Exception) {
+        synchronized(lock) {
+            val all = loadAll(ctx)
+            val target = all.find { it.id == id } ?: return
+            try { File(target.photoFile).delete() } catch (_: Exception) {}
+            saveAll(ctx, all - target)
+            prefs(ctx).edit().putStringSet(KEY_DELETED, deletedIds(ctx) + id).apply()
+        }
+        try {
+            val removed = deleteFromServer(id)
+            setLastSyncError(
+                ctx,
+                if (!removed && id in syncedIds(ctx)) "Server tidak menghapus motif ini. Cek izin hapus (RLS) Supabase." else null
+            )
+        } catch (e: Exception) {
             setLastSyncError(ctx, "Hapus di server gagal: ${e.message ?: "tidak diketahui"}")
         }
     }
@@ -238,6 +259,8 @@ object MotifStore {
      * dan mencatat error lewat lastSyncError() kalau gagal (bukan diam-diam).
      */
     fun syncFromServer(ctx: Context): Int {
+        // Diambil sebelum minta daftar: motif yang baru diupload saat menunggu tidak ikut terhapus.
+        val knownBefore = syncedIds(ctx)
         try {
             val req = Request.Builder()
                 .url("$SUPABASE_URL/rest/v1/motifs?select=*")
@@ -254,10 +277,24 @@ object MotifStore {
                 val existingIds = loadAll(ctx).map { it.id }.toMutableSet()
                 val all = loadAll(ctx).toMutableList()
                 var added = 0
+                val serverIds = (0 until arr.length()).map { arr.getJSONObject(it).getString("id") }.toSet()
+                // Daftar kosong / terpotong (batas 1000 baris) jangan dipakai untuk menghapus.
+                if (arr.length() in 1..999) removeDeletedElsewhere(ctx, knownBefore, serverIds)
+                markSynced(ctx, serverIds)
                 for (i in 0 until arr.length()) {
                     val o = arr.getJSONObject(i)
                     val id = o.getString("id")
-                    if (id in existingIds) continue
+                    if (id in existingIds) {
+                        synchronized(lock) {
+                            val current = loadAll(ctx)
+                            val serverName = o.optString("name")
+                            if (serverName.isNotBlank() && current.any { it.id == id && it.name != serverName }) {
+                                saveAll(ctx, current.map { if (it.id == id) it.copy(name = serverName) else it })
+                            }
+                        }
+                        continue
+                    }
+                    if (id in deletedIds(ctx)) continue
                     val photoUrl = o.getString("photo_url")
                     val localFile = File(photosDir(ctx), "$id.jpg")
                     try {
@@ -270,12 +307,14 @@ object MotifStore {
                         }
                         if (!localFile.exists() || localFile.length() == 0L) continue
                         val bmp = android.graphics.BitmapFactory.decodeFile(localFile.absolutePath)
-                        val fallbackSig = if (bmp != null) multiScaleSignature(bmp).second else ""
+                        // Selalu hitung dari foto: hash di server bisa buatan algoritma versi lama.
+                        if (bmp == null) { localFile.delete(); continue }
+                        val (localHash, localSig) = embed(ctx, bmp) to ""
                         all.add(
                             MotifEntry(
                                 id = id, name = o.getString("name"),
-                                hash = o.getString("hash"),
-                                colorSig = o.optString("color_sig", fallbackSig),
+                                hash = localHash,
+                                colorSig = localSig,
                                 photoFile = localFile.absolutePath,
                                 addedAt = o.optLong("added_at", System.currentTimeMillis())
                             )
@@ -284,7 +323,11 @@ object MotifStore {
                         added++
                     } catch (_: Exception) { /* satu motif gagal, lanjut yang lain */ }
                 }
-                if (added > 0) saveAll(ctx, all)
+                if (added > 0) synchronized(lock) {
+                    val current = loadAll(ctx)
+                    val ids = current.map { it.id }.toSet() + deletedIds(ctx)
+                    saveAll(ctx, current + all.takeLast(added).filter { it.id !in ids })
+                }
                 setLastSyncError(ctx, null)
                 return added
             }
@@ -345,6 +388,7 @@ object MotifStore {
      * di-upsert (ditimpa dengan data sama), bukan dobel atau error.
      */
     fun pushAllLocalToServer(ctx: Context): PushResult {
+        syncFromServer(ctx) // buang dulu yang sudah dihapus dari HP lain, supaya tidak hidup lagi
         val all = loadAll(ctx)
         var success = 0
         var lastError: String? = null
@@ -356,6 +400,7 @@ object MotifStore {
                     continue
                 }
                 uploadToServer(entry, file)
+                markSynced(ctx, listOf(entry.id))
                 success++
             } catch (e: Exception) {
                 lastError = "${entry.name}: ${e.message ?: "tidak diketahui"}"
@@ -365,19 +410,25 @@ object MotifStore {
         return PushResult(total = all.size, success = success, lastError = lastError)
     }
 
-    private fun deleteFromServer(id: String) {
+    /** true kalau ada baris yang benar-benar terhapus (RLS bisa menolak diam-diam). */
+    private fun deleteFromServer(id: String): Boolean {
         val delRow = Request.Builder()
             .url("$SUPABASE_URL/rest/v1/motifs?id=eq.$id")
             .addHeader("apikey", SUPABASE_KEY)
+            .addHeader("Prefer", "return=representation")
             .delete()
             .build()
-        http.newCall(delRow).execute().use { it.requireSuccessful("Hapus data motif") }
+        val removed = http.newCall(delRow).execute().use {
+            it.requireSuccessful("Hapus data motif")
+            JSONArray(it.body?.string() ?: "[]").length() > 0
+        }
         val delFile = Request.Builder()
             .url("$SUPABASE_URL/storage/v1/object/$BUCKET/$id.jpg")
             .addHeader("apikey", SUPABASE_KEY)
             .delete()
             .build()
-        http.newCall(delFile).execute().use { it.requireSuccessful("Hapus foto") }
+        if (removed) http.newCall(delFile).execute().use { it.requireSuccessful("Hapus foto") }
+        return removed
     }
 
     /**
@@ -403,8 +454,8 @@ object MotifStore {
                     android.graphics.BitmapFactory.decodeStream(stream)
                 } ?: continue
                 val photoFile = File(photosDir(ctx), "$id.jpg")
-                FileOutputStream(photoFile).use { out -> bmp.compress(Bitmap.CompressFormat.JPEG, 85, out) }
-                val (seedHash, seedSig) = multiScaleSignature(bmp)
+                FileOutputStream(photoFile).use { out -> bmp.compress(Bitmap.CompressFormat.JPEG, 93, out) }
+                val (seedHash, seedSig) = embed(ctx, bmp) to ""
                 all.add(
                     MotifEntry(
                         id = id, name = name, hash = seedHash, colorSig = seedSig,
@@ -432,328 +483,193 @@ object MotifStore {
     fun migrateHashesIfNeeded(ctx: Context) {
         val sp = prefs(ctx)
         if (sp.getInt(KEY_ALGO_VERSION, 0) == ALGO_VERSION) return
+        var failed = false
         try {
             val all = loadAll(ctx)
             val migrated = all.map { entry ->
                 try {
                     val bmp = android.graphics.BitmapFactory.decodeFile(entry.photoFile) ?: return@map entry
-                    val (mh, ms) = multiScaleSignature(bmp)
-                    entry.copy(hash = mh, colorSig = ms)
+                    entry.copy(hash = embed(ctx, bmp), colorSig = "")
                 } catch (_: Exception) {
+                    failed = true
                     entry // foto tidak kebaca (mis. belum sempat ke-sync) — biarkan apa adanya
                 }
             }
-            saveAll(ctx, migrated)
+            // Gabungkan per id: motif yang ditambah/dihapus selama proses ini tidak tertimpa.
+            val updated = migrated.associateBy { it.id }
+            synchronized(lock) { saveAll(ctx, loadAll(ctx).map { updated[it.id] ?: it }) }
         } catch (_: Exception) {
             // Gagal total (mis. database kosong/corrupt) — aman, akan dicoba lagi sesi berikutnya.
         } finally {
-            sp.edit().putInt(KEY_ALGO_VERSION, ALGO_VERSION).apply()
+            // Kalau ada yang gagal (mis. model belum ada), coba lagi saat app dibuka berikutnya.
+            if (!failed) sp.edit().putInt(KEY_ALGO_VERSION, ALGO_VERSION).apply()
         }
     }
 
-    /** Cari motif paling mirip, berdasar gabungan dHash + histogram warna (multi-skala). */
+    /** Cari motif paling mirip, berdasar kemiripan image embedding. */
+    /** Satu cara "melihat" foto scan: potongan tengah dengan ukuran tertentu. */
+    private const val SOLID_BELOW = 1.0
+    private const val PATTERN_ABOVE = 2.2
+
+    private class ScanView(val vectors: List<FloatArray>, val color: DoubleArray, val texture: Double)
+
+    /** Untuk ukur warna & tekstur cukup versi kecil, supaya hemat memori saat database besar. */
+    private fun decodeSmall(path: String): Bitmap? {
+        val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        android.graphics.BitmapFactory.decodeFile(path, bounds)
+        var sample = 1
+        while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 800) sample *= 2
+        return android.graphics.BitmapFactory.decodeFile(
+            path, android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
+        )
+    }
+
     fun findMatches(ctx: Context, bitmap: Bitmap, topN: Int = 3): List<Pair<MotifEntry, Int>> {
-        val (queryHash, querySig) = multiScaleSignature(bitmap)
+        // Foto sudah dipotong pengguna ke area motif; dicoba di 4 arah.
+        val views = listOf(
+            ScanView(
+                listOf(0, 90, 180, 270).flatMap { parse(embed(ctx, rotate(bitmap, it))) },
+                meanLab(bitmap),
+                texture(bitmap)
+            )
+        )
         return loadAll(ctx)
-            .map { it to combinedDistance(queryHash, querySig, it.hash, it.colorSig) }
+            .map { m ->
+                val refs = parse(m.hash)
+                val photo = decodeSmall(m.photoFile)
+                val refColor = photo?.let { meanLab(it) }
+                val refTexture = photo?.let { texture(it) } ?: 0.0
+                val gap = views.minOf { v ->
+                    val best = v.vectors.maxOfOrNull { q -> refs.maxOfOrNull { cosine(q, it) } ?: 0f } ?: 0f
+                    val patternGap = 1f - best.coerceIn(0f, 1f)
+                    if (refColor == null) return@minOf patternGap
+                    val bothSolid = v.texture < SOLID_BELOW && refTexture < SOLID_BELOW
+                    // Potongan "polos lawan bermotif" hanya kalau bedanya jelas. Satu batas
+                    // saja membuat foto yang sama bisa jatuh di dua sisi dan kehilangan 20%.
+                    val mismatch = minOf(v.texture, refTexture) < SOLID_BELOW &&
+                        maxOf(v.texture, refTexture) > PATTERN_ABOVE
+                    val color = colorDistance(v.color, refColor, bothSolid)
+                    // Warna polos: nilai dari warnanya saja. Selain itu pola dulu, warna
+                    // mengurangi skor di atas toleransi 3 (pengaruh lampu).
+                    if (bothSolid) color * 0.04f
+                    else patternGap + (color - 3f).coerceAtLeast(0f) * 0.025f +
+                        (if (mismatch) 0.2f else 0f)
+                }
+                m to (gap.coerceAtMost(1f) * 1000).toInt()
+            }
             .sortedBy { it.second }
+            // Satu motif boleh punya banyak foto: tampilkan yang paling mirip saja per nama.
+            .distinctBy { it.first.name.trim().lowercase() }
             .take(topN)
     }
 
-    /** % kemiripan dari skor gabungan (0 = identik, 100 = beda total). */
-    fun similarityPercent(distance: Int): Int =
-        (((HASH_BITS - distance).toFloat() / HASH_BITS) * 100f).toInt().coerceIn(0, 100)
+    /** Warna rata-rata bagian tengah foto dalam CIELAB. */
+    private fun meanLab(bitmap: Bitmap): DoubleArray {
+        val side = (minOf(bitmap.width, bitmap.height) * 0.7f).toInt().coerceAtLeast(1)
+        val center = Bitmap.createBitmap(bitmap, (bitmap.width - side) / 2, (bitmap.height - side) / 2, side, side)
+        val lab = DoubleArray(3)
+        androidx.core.graphics.ColorUtils.colorToLAB(smoothDownscale(center, 1, 1).getPixel(0, 0), lab)
+        return lab
+    }
 
-    /**
-     * Hitung dHash + colorSignature di SEMUA skala pada FOCUS_FRACTIONS sekaligus, lalu
-     * gabungkan jadi satu string per sinyal (dipisah "|") buat disimpan di MotifEntry.
-     * Ini yang dibandingkan combinedDistance() dengan cara coba semua kombinasi skala.
-     */
-    private fun multiScaleSignature(bitmap: Bitmap): Pair<String, String> {
-        // v10: rotasi dihitung SEKALI per orientasi (bukan per varian skala/geser) lalu
-        // dipakai ulang — merotasi bitmap penuh itu lumayan berat (copy semua piksel),
-        // jadi daripada 4 rotasi × 14 varian = 56x rotate, cukup 4x rotate lalu tiap
-        // rotasi dipakai buat 14 variannya masing-masing (tetap 56 hash/sig, tapi rotate
-        // cuma 4x).
-        val rotated = ROTATIONS.associateWith { deg -> rotateBitmap(bitmap, deg) }
-        val hashes = ROTATIONS.flatMap { deg ->
-            val src = rotated.getValue(deg)
-            SIGNATURE_VARIANTS.map { (f, dx, dy) -> dHash(src, f, dx, dy) }
-        }
-        val sigs = ROTATIONS.flatMap { deg ->
-            val src = rotated.getValue(deg)
-            SIGNATURE_VARIANTS.map { (f, dx, dy) -> colorSignature(src, f, dx, dy) }
-        }
-        return hashes.joinToString(SCALE_SEP) to sigs.joinToString(SCALE_SEP)
+    /** Selisih warna Lab. Untuk motif berpola, terang-gelap dibobot 0,7 (tergantung lampu). */
+    private fun colorDistance(a: DoubleArray, b: DoubleArray, bothSolid: Boolean): Float {
+        val dl = (a[0] - b[0]) * if (bothSolid) 1.0 else 0.7
+        val da = a[1] - b[1]
+        val db = a[2] - b[2]
+        return kotlin.math.sqrt(dl * dl + da * da + db * db).toFloat()
     }
 
     /**
-     * Rotasi bitmap penuh sebanyak `degrees` (0/90/180/270) SEBELUM di-crop/dianalisis —
-     * lihat ROTATIONS & catatan v10 di ALGO_VERSION. 0° dikembalikan apa adanya (tanpa
-     * copy) supaya kasus paling umum (foto tidak miring) tidak kena overhead rotasi.
+     * Tingkat tekstur: mendekati 0 = polos (piksel bersebelahan hampir sama). Dipakai beda antar tetangga (bukan sebaran
+     * seluruh foto) supaya bayangan/gradasi lampu tidak membuat warna polos dianggap bermotif.
+     * Terukur: serat kayu 2,7-3,3; polos mendekati 0.
      */
-    private fun rotateBitmap(bitmap: Bitmap, degrees: Int): Bitmap {
+    private fun texture(bitmap: Bitmap): Double {
+        val side = (minOf(bitmap.width, bitmap.height) * 0.7f).toInt().coerceAtLeast(1)
+        val center = Bitmap.createBitmap(bitmap, (bitmap.width - side) / 2, (bitmap.height - side) / 2, side, side)
+        val small = smoothDownscale(center, 64, 64)
+        val pixels = IntArray(64 * 64)
+        small.getPixels(pixels, 0, 64, 0, 0, 64, 64)
+        val gray = pixels.map { (((it shr 16) and 0xFF) + ((it shr 8) and 0xFF) + (it and 0xFF)) / 3.0 }
+        var diff = 0.0
+        for (y in 0 until 63) for (x in 0 until 63) {
+            val i = y * 64 + x
+            diff += kotlin.math.abs(gray[i] - gray[i + 1]) + kotlin.math.abs(gray[i] - gray[i + 64])
+        }
+        return diff / (63 * 63 * 2)
+    }
+
+    private fun rotate(bitmap: Bitmap, degrees: Int): Bitmap {
         if (degrees == 0) return bitmap
-        return try {
-            val matrix = android.graphics.Matrix().apply { postRotate(degrees.toFloat()) }
-            Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
-        } catch (_: Exception) {
-            bitmap
-        }
+        val matrix = android.graphics.Matrix().apply { postRotate(degrees.toFloat()) }
+        return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
     }
 
     /**
-     * Potong bitmap jadi persegi tepat di tengah (ambil sisi terpendek), LALU perkecil
-     * lagi ke `fraction` dari persegi itu supaya yang dianalisis cuma bagian tengah
-     * foto (objeknya), bukan ikut tangan/background di pinggir frame yang biasanya beda
-     * tiap kali foto diambil ulang walau objeknya sama persis. `fraction` sekarang jadi
-     * parameter (bukan konstanta tetap) supaya bisa dicoba di beberapa skala — lihat
-     * FOCUS_FRACTIONS & multiScaleSignature().
+     * Perkecil bertahap (maksimal setengah per langkah). Sekali lompat dari ratusan
+     * piksel ke ukuran kecil cuma mengambil sedikit sampel, sehingga detail hilang acak.
      */
-    private fun centerCropSquare(bitmap: Bitmap, fraction: Float, dxFraction: Float = 0f, dyFraction: Float = 0f): Bitmap {
-        val size = minOf(bitmap.width, bitmap.height)
-        if (size <= 0) return bitmap
-        val x0 = (bitmap.width - size) / 2
-        val y0 = (bitmap.height - size) / 2
-        val focusSize = (size * fraction).toInt().coerceAtLeast(1)
-        val margin = size - focusSize
-        // dxFraction/dyFraction = seberapa jauh digeser dari posisi TENGAH, sebagai
-        // fraksi dari sisa ruang (margin) di luar area fokus — 0 = tengah (default lama),
-        // ±1 = mentok ke salah satu sisi. Dipakai buat coba beberapa posisi crop (lihat
-        // SHIFT_FRACTIONS) supaya foto yang framingnya geser dikit tetap bisa ketemu.
-        val fx = (x0 + margin / 2f + dxFraction * (margin / 2f)).toInt().coerceIn(x0, x0 + margin)
-        val fy = (y0 + margin / 2f + dyFraction * (margin / 2f)).toInt().coerceIn(y0, y0 + margin)
-        return try { Bitmap.createBitmap(bitmap, fx, fy, focusSize, focusSize) } catch (_: Exception) { bitmap }
+    internal fun smoothDownscale(src: Bitmap, w: Int, h: Int): Bitmap {
+        var current = src
+        while (current.width / 2 >= w && current.height / 2 >= h) {
+            current = Bitmap.createScaledBitmap(current, current.width / 2, current.height / 2, true)
+        }
+        return Bitmap.createScaledBitmap(current, w, h, true)
+    }
+
+    /** Jarak 0..1000 (lihat findMatches) menjadi persen kemiripan. */
+    fun similarityPercent(distance: Int): Int = ((1000 - distance) / 10).coerceIn(0, 100)
+
+    private var embedder: ImageEmbedder? = null
+
+    private fun embedder(ctx: Context): ImageEmbedder = embedder ?: try {
+        ImageEmbedder.createFromOptions(
+            ctx.applicationContext,
+            ImageEmbedder.ImageEmbedderOptions.builder()
+                .setBaseOptions(BaseOptions.builder().setModelAssetPath("mobilenet_v3_large.tflite").build())
+                .setL2Normalize(true)
+                .build()
+        ).also { embedder = it }
+    } catch (e: LinkageError) {
+        // Library native gagal dimuat jangan sampai mematikan service (fitur lain ikut mati).
+        throw IllegalStateException("Model motif tidak bisa dimuat", e)
     }
 
     /**
-     * BUG FIX (akurasi turun kalau 2 foto motif yang SAMA diambil di pencahayaan BEDA):
-     * sebelum ini, dHash & colorSignature langsung dihitung dari piksel mentah — padahal
-     * lampu kuning/neon/matahari sore bikin SEMUA warna di foto ketarik ke satu arah
-     * (oranye/biru dsb), jadi 2 foto objek identik bisa punya corak warna (hue) yang
-     * kelihatan beda jauh cuma gara-gara warna lampu, bukan gara-gara motifnya beda.
-     * Koreksi gray-world ini menormalkan rata-rata R/G/B foto supaya mendekati abu-abu
-     * netral dulu (asumsi: rata-rata warna di satu foto "seharusnya" netral, jadi kalau
-     * rata-ratanya condong oranye, itu kemungkinan besar warna lampu, bukan warna objek),
-     * sehingga sisa warnanya lebih mencerminkan motif aslinya, bukan warna cahaya ruangan.
-     * Faktor koreksi di-CLAMP + cuma diterapkan SEPARUH (bukan penuh) supaya motif yang
-     * warnanya memang dominan satu warna (mis. batik merah pekat) tidak ikut "dipudarkan"
-     * jadi abu-abu oleh asumsi gray-world ini — cuma warna lampu yang dikurangi, bukan
-     * warna asli objeknya.
+     * Sampel memanjang dipecah jadi beberapa persegi (kiri, tengah, kanan) supaya
+     * seratnya tidak gepeng saat masuk model. Disimpan sebagai "a,b,c|d,e,f".
      */
-    private fun whiteBalanceCorrect(bitmap: Bitmap): Bitmap {
-        val w = bitmap.width; val h = bitmap.height
-        if (w <= 0 || h <= 0) return bitmap
-        val pixels = IntArray(w * h)
-        bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
-        var sumR = 0L; var sumG = 0L; var sumB = 0L
-        for (p in pixels) {
-            sumR += (p shr 16) and 0xFF
-            sumG += (p shr 8) and 0xFF
-            sumB += p and 0xFF
-        }
-        val n = pixels.size.toFloat()
-        val avgR = sumR / n; val avgG = sumG / n; val avgB = sumB / n
-        val gray = (avgR + avgG + avgB) / 3f
-        if (gray < 4f) return bitmap // foto nyaris hitam total — hindari faktor koreksi yang liar
-        fun factor(avgC: Float): Float {
-            val pure = (gray / avgC.coerceAtLeast(1f)).coerceIn(0.6f, 1.6f)
-            return 1f + (pure - 1f) * 0.5f // cuma koreksi separuh jalan, bukan penuh
-        }
-        val fR = factor(avgR); val fG = factor(avgG); val fB = factor(avgB)
-        for (i in pixels.indices) {
-            val p = pixels[i]
-            val a = (p shr 24) and 0xFF
-            val r = (((p shr 16) and 0xFF) * fR).toInt().coerceIn(0, 255)
-            val g = (((p shr 8) and 0xFF) * fG).toInt().coerceIn(0, 255)
-            val b = ((p and 0xFF) * fB).toInt().coerceIn(0, 255)
-            pixels[i] = (a shl 24) or (r shl 16) or (g shl 8) or b
-        }
-        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        out.setPixels(pixels, 0, w, 0, 0, w, h)
-        return out
-    }
-
-    /**
-     * BUG FIX (motif susah kebaca/kurang akurat kalau foto KURANG CAHAYA atau ada
-     * HALANGAN seperti silau/pantulan cahaya di sebagian foto): foto gelap biasanya
-     * punya detail tekstur yang SEBENARNYA ADA tapi "kepepet" di rentang gelap (mis.
-     * cuma kepake nilai 10–40 dari skala 0–255), jadi tekstur asli hampir gak kebaca.
-     * Titik silau/pantulan cahaya pula bikin segelintir piksel jadi putih total (255)
-     * dan bisa menggeser perhitungan kalau ikut dianggap bagian normal dari foto.
-     *
-     * Fungsi ini (jalan SEBELUM foto diperkecil ke grid dHash/colorSignature, bukan
-     * sesudah, karena supaya efeknya ikut terbawa saat piksel dirata-ratakan sewaktu
-     * diperkecil):
-     *  1) Cari titik hitam & putih "efektif" pakai PERSENTIL (2%–98%) dari histogram
-     *     kecerahan — bukan nilai gelap/terang paling ekstrem (biar 1-2 titik silau
-     *     atau noise sensor gak ikut menentukan, cuma mayoritas piksel yang dipakai).
-     *  2) Regangkan (stretch) rentang itu ke 0–255 penuh, supaya tekstur yang tadinya
-     *     kepepet di area gelap jadi kebaca jelas.
-     *  3) Tambah gamma ringan (<1) buat angkat area bayangan sedikit lebih jauh lagi,
-     *     tanpa bikin foto yang udah cukup terang jadi pucat/over-bright.
-     */
-    private fun autoContrastAndLiftShadows(bitmap: Bitmap): Bitmap {
-        val w = bitmap.width; val h = bitmap.height
-        if (w <= 0 || h <= 0) return bitmap
-        val pixels = IntArray(w * h)
-        bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
-        val n = pixels.size
-        if (n == 0) return bitmap
-        val hist = IntArray(256)
-        for (p in pixels) {
-            val r = (p shr 16) and 0xFF; val g = (p shr 8) and 0xFF; val b = p and 0xFF
-            hist[(r + g + b) / 3]++
-        }
-        val p2 = (n * 0.02f).toInt().coerceAtLeast(1)
-        var cum = 0; var lo = 0
-        for (v in 0..255) { cum += hist[v]; if (cum >= p2) { lo = v; break } }
-        cum = 0; var hi = 255
-        for (v in 255 downTo 0) { cum += hist[v]; if (cum >= p2) { hi = v; break } }
-        if (hi <= lo) return bitmap // foto nyaris rata/flat total — hindari stretch liar/pembagian 0
-        val range = (hi - lo).toFloat()
-        val gamma = 0.85 // <1 = angkat shadow sedikit
-        val lut = IntArray(256)
-        for (v in 0..255) {
-            val stretched = ((v - lo) / range).coerceIn(0f, 1f)
-            val lifted = Math.pow(stretched.toDouble(), gamma).toFloat()
-            lut[v] = (lifted * 255f).toInt().coerceIn(0, 255)
-        }
-        for (i in pixels.indices) {
-            val p = pixels[i]
-            val a = (p shr 24) and 0xFF
-            val r = lut[(p shr 16) and 0xFF]
-            val g = lut[(p shr 8) and 0xFF]
-            val b = lut[p and 0xFF]
-            pixels[i] = (a shl 24) or (r shl 16) or (g shl 8) or b
-        }
-        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        out.setPixels(pixels, 0, w, 0, 0, w, h)
-        return out
-    }
-
-    // ── Sinyal 1: dHash (difference hash) — tekstur/pola terang-gelap ──
-    // Gradien HORIZONTAL + VERTIKAL digabung (bukan cuma horizontal) supaya pola yang
-    // bedanya di arah vertikal (garis/baris motif) juga ikut kebaca, bukan cuma beda kolom.
-    private fun dHash(bitmap: Bitmap, fraction: Float, dxFraction: Float = 0f, dyFraction: Float = 0f): String {
-        val n = HASH_GRID
-        val square = autoContrastAndLiftShadows(centerCropSquare(bitmap, fraction, dxFraction, dyFraction))
-        val resized = whiteBalanceCorrect(Bitmap.createScaledBitmap(square, n, n, true))
-        val gray = Array(n) { IntArray(n) }
-        for (y in 0 until n) for (x in 0 until n) {
-            val p = resized.getPixel(x, y)
-            val r = (p shr 16) and 0xFF; val g = (p shr 8) and 0xFF; val b = p and 0xFF
-            gray[y][x] = (r + g + b) / 3
-        }
-        val bits = StringBuilder(HASH_BITS)
-        // Horizontal: tiap baris, bandingkan kolom berdampingan.
-        for (y in 0 until n) for (x in 0 until n - 1) {
-            bits.append(if (gray[y][x] > gray[y][x + 1]) '1' else '0')
-        }
-        // Vertikal: tiap kolom, bandingkan baris berdampingan.
-        for (x in 0 until n) for (y in 0 until n - 1) {
-            bits.append(if (gray[y][x] > gray[y + 1][x]) '1' else '0')
-        }
-        return bits.toString()
-    }
-
-    /**
-     * Jarak Hamming, diskalakan proporsional ke HASH_BITS saat ini kalau panjang hash
-     * beda (mis. entri lama sebelum migrasi selesai) — supaya skala persentase tetap
-     * adil, bukan selalu "beda total" hanya gara-gara panjang string tidak sama.
-     */
-    private fun hammingDistance(a: String, b: String): Int {
-        val len = minOf(a.length, b.length)
-        if (len == 0) return HASH_BITS
-        var d = 0
-        for (i in 0 until len) if (a[i] != b[i]) d++
-        return if (len == HASH_BITS) d else ((d.toFloat() / len) * HASH_BITS).toInt()
-    }
-
-    // ── Sinyal 2: histogram warna (hue, dibobot saturasi) — tahan beda kecerahan/sudut ──
-    private fun colorSignature(bitmap: Bitmap, fraction: Float, dxFraction: Float = 0f, dyFraction: Float = 0f): String {
-        val w = 32; val h = 32
-        val square = autoContrastAndLiftShadows(centerCropSquare(bitmap, fraction, dxFraction, dyFraction))
-        val resized = whiteBalanceCorrect(Bitmap.createScaledBitmap(square, w, h, true))
-        val buckets = FloatArray(HUE_BUCKETS)
-        var total = 0f
-        val hsv = FloatArray(3)
-        for (y in 0 until h) for (x in 0 until w) {
-            val p = resized.getPixel(x, y)
-            android.graphics.Color.colorToHSV(p, hsv)
-            if (hsv[1] < 0.12f) continue // abaikan piksel abu-abu/putih/hitam (gak berwarna)
-            val bucket = ((hsv[0] / 360f) * HUE_BUCKETS).toInt().coerceIn(0, HUE_BUCKETS - 1)
-            // Dibobot saturasi: piksel warna pekat lebih berpengaruh daripada yang pudar/kusam,
-            // jadi corak warna utama motif lebih menonjol dibanding noise pencahayaan.
-            buckets[bucket] += hsv[1]
-            total += hsv[1]
-        }
-        if (total > 0f) for (i in buckets.indices) buckets[i] = buckets[i] / total
-        return buckets.joinToString(",") { "%.4f".format(it) }
-    }
-
-    /** Jarak histogram (0 = sama persis, 1 = beda total), diskalakan ke 0..HASH_BITS. */
-    private fun histogramDistanceScaled(a: String, b: String): Int {
-        if (a.isEmpty() || b.isEmpty()) return HASH_BITS
-        val av = a.split(",").mapNotNull { it.toFloatOrNull() }
-        val bv = b.split(",").mapNotNull { it.toFloatOrNull() }
-        if (av.isEmpty() || bv.isEmpty()) return HASH_BITS
-        // Format lama (jumlah bucket beda, mis. sebelum migrasi selesai): bandingkan
-        // sebanyak bucket yang sama-sama ada saja, daripada langsung dianggap beda total.
-        val n = minOf(av.size, bv.size)
-        var diff = 0f
-        for (i in 0 until n) diff += kotlin.math.abs(av[i] - bv[i])
-        val normalized = (diff / 2f).coerceIn(0f, 1f) // total variation distance, maks 1.0
-        return (normalized * HASH_BITS).toInt()
-    }
-
-    /**
-     * Gabungan dua sinyal: 70% tekstur (dHash) + 30% warna (histogram), per PASANGAN skala.
-     * Warna dikurangi bobotnya (sebelumnya 40%) karena lebih gampang terganggu
-     * oleh warna tangan/background di sekitar objek yang beda tiap foto diambil,
-     * sedangkan tekstur (dHash) lebih stabil untuk objek yang benar-benar sama.
-     */
-    private fun combinedDistanceAt(hashA: String, sigA: String, hashB: String, sigB: String): Int {
-        val dH = hammingDistance(hashA, hashB)
-        val dC = histogramDistanceScaled(sigA, sigB)
-        return ((dH * 0.7f) + (dC * 0.3f)).toInt()
-    }
-
-    /**
-     * hashA/sigA/hashB/sigB adalah string MULTI-SKALA (digabung "|", lihat
-     * multiScaleSignature). Query difoto belum tentu dari jarak/zoom yang persis sama
-     * dengan foto yang tersimpan di database, jadi di sini dicoba SEMUA kombinasi
-     * skala query (i) vs skala database (j), dan diambil kombinasi yang jaraknya
-     * PALING KECIL (paling mirip) — itulah skor akhir yang dipakai.
-     *
-     * v9: kembali ke minimum tunggal (lihat catatan "v8: EKSPERIMEN GAGAL" di atas
-     * ALGO_VERSION) — rata-rata beberapa kombinasi terkecil yang dicoba di v8 malah
-     * menurunkan skor motif yang BENAR-BENAR SAMA (terutama tekstur berulang seperti
-     * serat kayu), karena sebagian besar dari 196 pasangan memang membandingkan area
-     * crop yang beda framing, bukan kecocokan yang gagal. Minimum tunggal lebih tepat:
-     * kalau motifnya betulan sama, PASTI ada satu pasangan skala/geseran yang align
-     * nyaris sempurna, dan itulah yang harusnya dipakai sebagai skor.
-     *
-     * Tetap kompatibel dengan entri lama format 1-skala (sebelum migrasi selesai):
-     * split("|") pada string tanpa "|" cuma menghasilkan list berisi 1 elemen, jadi
-     * otomatis diperlakukan sebagai "1 skala saja" tanpa perlu kode khusus.
-     */
-    private fun combinedDistance(hashA: String, sigA: String, hashB: String, sigB: String): Int {
-        val hashesA = hashA.split(SCALE_SEP)
-        val sigsA = sigA.split(SCALE_SEP)
-        val hashesB = hashB.split(SCALE_SEP)
-        val sigsB = sigB.split(SCALE_SEP)
-        var best = Int.MAX_VALUE
-        for (i in hashesA.indices) {
-            val hA = hashesA[i]
-            val sA = sigsA.getOrElse(i) { "" }
-            for (j in hashesB.indices) {
-                val hB = hashesB[j]
-                val sB = sigsB.getOrElse(j) { "" }
-                val d = combinedDistanceAt(hA, sA, hB, sB)
-                if (d < best) best = d
+    @Synchronized
+    private fun embed(ctx: Context, bitmap: Bitmap): String {
+        val w = bitmap.width
+        val h = bitmap.height
+        val side = minOf(w, h)
+        val tiles = if (maxOf(w, h) < side * 1.3f) {
+            val c = (side * 0.7f).toInt().coerceAtLeast(1)
+            listOf(bitmap, Bitmap.createBitmap(bitmap, (w - c) / 2, (h - c) / 2, c, c))
+        } else {
+            listOf(0f, 0.5f, 1f).map { p ->
+                Bitmap.createBitmap(bitmap, ((w - side) * p).toInt(), ((h - side) * p).toInt(), side, side)
             }
         }
-        return if (best == Int.MAX_VALUE) HASH_BITS else best
+        return tiles.joinToString("|") { bmp ->
+            val argb = bmp.copy(Bitmap.Config.ARGB_8888, false)
+            embedder(ctx).embed(BitmapImageBuilder(argb).build())
+                .embeddingResult().embeddings()[0].floatEmbedding().joinToString(",")
+        }
+    }
+
+    private fun parse(value: String): List<FloatArray> = value.split("|").mapNotNull { part ->
+        val nums = part.split(",").mapNotNull { it.toFloatOrNull() }
+        if (nums.size < 2) null else nums.toFloatArray()
+    }
+
+    /** Vektor sudah dinormalisasi, jadi cosine = dot product. Format lama (panjang beda) = 0. */
+    private fun cosine(a: FloatArray, b: FloatArray): Float {
+        if (a.size != b.size) return 0f
+        var sum = 0f
+        for (i in a.indices) sum += a[i] * b[i]
+        return sum
     }
 }

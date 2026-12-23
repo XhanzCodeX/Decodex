@@ -2339,6 +2339,7 @@ class ScannerService : Service() {
     private val scanHistory = mutableListOf<ScanHistoryEntry>()
 
     private fun showScanningOverlay() {
+        if (scanningOverlay != null) return
         val accent = currentAccent()
         val bgColor = menuBackground()
         val type = if (Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
@@ -2481,7 +2482,10 @@ class ScannerService : Service() {
         ).apply { gravity = Gravity.CENTER }
 
 
-        try { wm.addView(root, params) } catch (_: Exception) { return }
+        try { wm.addView(root, params) } catch (_: Exception) {
+            listOf(spinAnim, dotAnim, progAnim, laserAnim).forEach { it.cancel() }
+            return
+        }
 
         scanningOverlay = root
 
@@ -2508,14 +2512,10 @@ class ScannerService : Service() {
         scanningOverlay = null
         // Hentikan semua animator
         (root.tag as? Array<*>)?.forEach { (it as? ValueAnimator)?.cancel() }
-        handler.post {
-            root.animate()
-                .alpha(0f).scaleX(0.78f).scaleY(0.78f)
-                .setDuration(160)
-                .setInterpolator(android.view.animation.AccelerateInterpolator(1.4f))
-                .withEndAction { try { wm.removeView(root) } catch (_: Exception) {} }
-                .start()
-        }
+        // Called on the main thread. Remove immediately so a new scan cannot
+        // overlap an old overlay or leave an animated window behind on shutdown.
+        root.animate().cancel()
+        try { wm.removeView(root) } catch (_: Exception) {}
     }
 
     private var notDetectedOverlay: View? = null
@@ -2625,7 +2625,7 @@ class ScannerService : Service() {
             requestCaptureAgain()
             return
         }
-        if (!busy.compareAndSet(false, true)) {
+        if (motifMatchBusy.get() || !busy.compareAndSet(false, true)) {
             update("SCAN SEDANG BERJALAN • tunggu sampai selesai")
             return
         }
@@ -2637,7 +2637,8 @@ class ScannerService : Service() {
         pageFingerprints.clear()
         pages = 0
         lastPage = ""
-        handler.post { showScanningOverlay() }
+        // Tampilkan indikator selama proses scan; tutup di blok finally.
+        showScanningOverlay()
         scope.launch {
             var unchangedCount = 0
             var stoppedReason = "Batas pengaman 120 langkah tercapai"
@@ -3238,7 +3239,7 @@ class ScannerService : Service() {
             setLineSpacing(0f, 1.15f)
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f).also { it.marginStart = dp(12) }
         })
-        card.addView(headerRow)
+        if (title.isNotBlank()) card.addView(headerRow)
 
         if (message != null) {
             card.addView(TextView(this).apply {
@@ -3723,30 +3724,75 @@ class ScannerService : Service() {
         scope.launch(Dispatchers.IO) {
             try {
                 val input = contentResolver.openInputStream(uri) ?: throw Exception("Tidak bisa membaca foto")
-                val decodedBmp = android.graphics.BitmapFactory.decodeStream(input)
-                input.close()
+                // Baca ukurannya dulu, supaya foto raksasa langsung dibaca dalam versi kecil.
+                val limit = if (purpose.startsWith("motif_")) 3000 else 1600
+                val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                input.use { android.graphics.BitmapFactory.decodeStream(it, null, bounds) }
+                var sample = 1
+                while (maxOf(bounds.outWidth, bounds.outHeight) / sample > limit) sample *= 2
+                val decodedBmp = contentResolver.openInputStream(uri)?.use {
+                    android.graphics.BitmapFactory.decodeStream(
+                        it, null, android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
+                    )
+                }
                 if (decodedBmp == null) throw Exception("Format foto tidak didukung")
                 // Luruskan dulu sesuai tag EXIF (lihat catatan di atas) SEBELUM diperkecil,
                 // supaya hitungan longSide/scaleF di bawah pakai lebar-tinggi yang sudah benar.
                 val rawBmp = rotateBitmapIfNeeded(decodedBmp, exifOrientationDegrees(uri))
-                val maxDim = 800
+                val maxDim = if (purpose.startsWith("motif_")) 3000 else 800
                 val longSide = maxOf(rawBmp.width, rawBmp.height)
                 val scaleF = if (longSide > maxDim) maxDim.toFloat() / longSide else 1f
                 val bmp = if (scaleF < 1f) {
-                    android.graphics.Bitmap.createScaledBitmap(
-                        rawBmp, (rawBmp.width * scaleF).toInt(), (rawBmp.height * scaleF).toInt(), true
+                    MotifStore.smoothDownscale(
+                        rawBmp, (rawBmp.width * scaleF).toInt(), (rawBmp.height * scaleF).toInt()
                     )
                 } else rawBmp
                 handler.post {
                     when (purpose) {
-                        "motif_add" -> promptMotifName(bmp)
-                        "motif_match" -> showMotifMatchResult(bmp)
+                        "motif_add" -> pickMotifArea(bmp) { promptMotifName(it) }
+                        "motif_match" -> pickMotifArea(bmp) { showMotifMatchResult(it) }
                     }
                 }
+            } catch (e: OutOfMemoryError) {
+                handler.post { android.widget.Toast.makeText(this@ScannerService, "Memori HP tidak cukup untuk foto ini, coba foto ulang.", android.widget.Toast.LENGTH_LONG).show() }
             } catch (e: Exception) {
-                handler.post { android.widget.Toast.makeText(this@ScannerService, "Gagal memuat foto: ${e.message}", android.widget.Toast.LENGTH_SHORT).show() }
+                handler.post { showThemedInfo(title = "Scan Gagal", message = "Gagal memuat foto: ${e.message}", icon = IconView.Icon.BOLT) }
             }
         }
+    }
+
+    /** Minta pengguna menandai bagian motifnya, supaya tangan & latar tidak ikut dibandingkan. */
+    private fun pickMotifArea(bmp: android.graphics.Bitmap, onPicked: (android.graphics.Bitmap) -> Unit) {
+        val view = CropView(this, bmp, (resources.displayMetrics.heightPixels * 0.5).toInt())
+        themedDialogWindow(
+            title = "Pilih Area Motif",
+            icon = IconView.Icon.LAYERS,
+            message = "Kotak hanya berisi motif. Geser kotaknya, tarik sudutnya.",
+            widthDp = 320,
+            body = { _ -> view },
+            actions = listOf(
+                DialogAction("Batal", style = 0),
+                DialogAction("Pakai", style = 1, action = {
+                    val c = view.cropped()
+                    val side = maxOf(c.width, c.height)
+                    val sized =
+                        if (side <= 1600) c
+                        else MotifStore.smoothDownscale(c, maxOf(1, c.width * 1600 / side), maxOf(1, c.height * 1600 / side))
+                    // Otomatis dipertajam, baik saat daftar maupun scan supaya perbandingannya setara.
+                    // Di latar belakang supaya layar tidak macet saat foto besar diproses.
+                    scope.launch(Dispatchers.IO) {
+                        try {
+                            val sharp = ZoomView.sharpen(sized, 0.8f)
+                            handler.post { if (scope.isActive) onPicked(sharp) }
+                        } catch (e: OutOfMemoryError) {
+                            handler.post { if (scope.isActive) showThemedInfo(title = "Scan Gagal", message = "Memori tidak cukup untuk memproses foto.", icon = IconView.Icon.BOLT) }
+                        } catch (e: Exception) {
+                            handler.post { if (scope.isActive) showThemedInfo(title = "Scan Gagal", message = e.message ?: "Gagal memproses foto.", icon = IconView.Icon.BOLT) }
+                        }
+                    }
+                })
+            )
+        )
     }
 
     /** Dialog isi nama/kode motif, lalu simpan ke database offline (tanpa AI). */
@@ -3757,7 +3803,12 @@ class ScannerService : Service() {
             icon = IconView.Icon.BOLT
         ) { name ->
             scope.launch(Dispatchers.IO) {
-                val entry = MotifStore.addMotif(this@ScannerService, name, bmp)
+                val entry = try {
+                    MotifStore.addMotif(this@ScannerService, name, bmp)
+                } catch (e: Exception) {
+                    handler.post { showThemedInfo(title = "Gagal Menyimpan", message = "${e.message}", icon = IconView.Icon.BOLT) }
+                    return@launch
+                }
                 val err = MotifStore.lastSyncError(this@ScannerService)
                 handler.post {
                     // Kalau upload ke server gagal, bilang terus terang — jangan biarkan
@@ -3784,19 +3835,44 @@ class ScannerService : Service() {
     }
 
     /** Cocokkan foto ke database lokal (hamming distance), tampilkan hasil terbaik. */
+    private val motifMatchBusy = AtomicBoolean(false)
+
     private fun showMotifMatchResult(bmp: android.graphics.Bitmap) {
-        scope.launch(Dispatchers.IO) {
-            val matches = MotifStore.findMatches(this@ScannerService, bmp, topN = 3)
-            handler.post {
-                if (matches.isEmpty()) {
-                    showThemedInfo(
-                        title = "Belum Ada Database",
-                        message = "Database motif masih kosong. Tambahkan motif dulu lewat \"Tambah Motif ke Database\".",
+        if (busy.get() || !motifMatchBusy.compareAndSet(false, true)) return
+        showScanningOverlay()
+        scope.launch {
+            try {
+                val matches = withContext(Dispatchers.IO) {
+                    MotifStore.findMatches(this@ScannerService, bmp, topN = 5)
+                }
+                hideScanningOverlay()
+                when {
+                    matches.isEmpty() -> showThemedInfo(
+                        title = "Scan Gagal",
+                        message = "Database motif masih kosong. Tambahkan motif terlebih dahulu.",
                         icon = IconView.Icon.LAYERS
                     )
-                    return@post
+                    MotifStore.similarityPercent(matches.first().second) < 60 -> themedDialogWindow(
+                        title = "Scan Gagal",
+                        icon = IconView.Icon.BOLT,
+                        message = "Kemiripan rendah. Kandidat motif masih dapat diperiksa.",
+                        actions = listOf(
+                            DialogAction("Tutup", style = 0),
+                            DialogAction("Lihat Kandidat", style = 1, action = {
+                                showMotifMatchResultWithPhotos(bmp, matches)
+                            })
+                        )
+                    )
+                    else -> showMotifMatchResultWithPhotos(bmp, matches)
                 }
-                showMotifMatchResultWithPhotos(bmp, matches)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                hideScanningOverlay()
+                showThemedInfo(title = "Scan Gagal", message = e.message ?: "Tidak dapat mencocokkan motif.", icon = IconView.Icon.BOLT)
+            } finally {
+                hideScanningOverlay()
+                motifMatchBusy.set(false)
             }
         }
     }
@@ -3823,7 +3899,7 @@ class ScannerService : Service() {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
             }
-            fun photoColumn(label: String, bitmap: android.graphics.Bitmap?): LinearLayout =
+            fun photoColumn(label: String, bitmap: android.graphics.Bitmap?, onZoom: () -> Unit): LinearLayout =
                 LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL
                     gravity = Gravity.CENTER_HORIZONTAL
@@ -3834,12 +3910,13 @@ class ScannerService : Service() {
                     if (bitmap != null) {
                         box.addView(ImageView(this@ScannerService).apply {
                             scaleType = ImageView.ScaleType.CENTER_CROP
-                            setImageBitmap(bitmap)
+                            showBright(bitmap)
                         }, FrameLayout.LayoutParams(thumbPx, thumbPx))
                     } else {
                         box.addView(IconView(this@ScannerService, IconView.Icon.LAYERS, Ui.alpha(pal.accent, 150)),
                             FrameLayout.LayoutParams(dp(28), dp(28), Gravity.CENTER))
                     }
+                    box.setOnClickListener { it.haptic(); onZoom() }
                     addView(box, LinearLayout.LayoutParams(thumbPx, thumbPx))
                     addView(TextView(this@ScannerService).apply {
                         text = label; textSize = 9.5f; gravity = Gravity.CENTER
@@ -3848,7 +3925,7 @@ class ScannerService : Service() {
                         setPadding(0, dp(6), 0, 0)
                     })
                 }
-            photoRow.addView(photoColumn("HASIL SCAN", queryBmp))
+            photoRow.addView(photoColumn("HASIL SCAN", queryBmp) { showPhotoZoom(queryBmp, "Hasil scan") })
             photoRow.addView(TextView(this).apply {
                 text = "VS"; textSize = 11f
                 setTextColor(Ui.alpha(pal.accent, 170))
@@ -3856,12 +3933,12 @@ class ScannerService : Service() {
                 layoutParams = LinearLayout.LayoutParams(-2, -2).also { it.leftMargin = dp(8); it.rightMargin = dp(8) }
             })
             val matchThumb = decodeSampledBitmap(best.first.photoFile, thumbPx, thumbPx)
-            photoRow.addView(photoColumn(best.first.name.uppercase(Locale.US), matchThumb))
+            photoRow.addView(photoColumn(best.first.name.uppercase(Locale.US), matchThumb) { zoomMotifPhoto(best.first) })
             col.addView(photoRow)
 
             // ── Persentase kemiripan ──────────────────────────────────────
             col.addView(TextView(this).apply {
-                text = "$bestPct% MIRIP"
+                text = "MOTIF : ${best.first.name}"
                 textSize = 16f; gravity = Gravity.CENTER
                 setTextColor(pal.accent)
                 typeface = android.graphics.Typeface.create("monospace", android.graphics.Typeface.BOLD)
@@ -3870,36 +3947,108 @@ class ScannerService : Service() {
             })
 
             // ── Kandidat lain (kalau ada) ─────────────────────────────────
-            if (matches.size > 1) {
+            // Persen bisa meleset, jadi 4 kandidat berikutnya ditampilkan bergambar.
+            val others = matches.drop(1)
+            if (others.isNotEmpty()) {
                 col.addView(View(this).apply {
                     layoutParams = LinearLayout.LayoutParams(-1, dp(1)).also { it.topMargin = dp(12); it.bottomMargin = dp(8) }
                     background = Ui.rect(Ui.alpha(pal.text, 18), 0f)
                 })
                 col.addView(TextView(this).apply {
-                    text = "KANDIDAT LAIN"; textSize = 9f
+                    text = "KEMUNGKINAN LAIN"; textSize = 9f
                     setTextColor(Ui.alpha(pal.text, 140)); letterSpacing = .16f
                     typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
                     layoutParams = LinearLayout.LayoutParams(-1, -2).also { it.bottomMargin = dp(4) }
                 })
-                matches.drop(1).forEach { (m, dist) ->
-                    col.addView(TextView(this).apply {
-                        text = "•  ${m.name}  (${MotifStore.similarityPercent(dist)}%)"
+                others.forEach { (m, dist) ->
+                    val row = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(0, dp(3), 0, dp(3))
+                    }
+                    row.addView(ImageView(this).apply {
+                        scaleType = ImageView.ScaleType.CENTER_CROP
+                        showBright(decodeSampledBitmap(m.photoFile, dp(48), dp(48)))
+                        setOnClickListener { it.haptic(); zoomMotifPhoto(m) }
+                    }, LinearLayout.LayoutParams(dp(48), dp(48)).also { it.marginEnd = dp(10) })
+                    row.addView(TextView(this).apply {
+                        text = "${m.name}  •  ${MotifStore.similarityPercent(dist)}%"
                         textSize = 11.5f
                         setTextColor(Ui.alpha(pal.text, 190))
                         setPadding(0, dp(2), 0, dp(2))
                     })
+                    col.addView(row)
                 }
             }
-            col
+            val maxH = (resources.displayMetrics.heightPixels * 0.62).toInt()
+            object : ScrollView(this) {
+                override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                    super.onMeasure(widthMeasureSpec,
+                        android.view.View.MeasureSpec.makeMeasureSpec(maxH, android.view.View.MeasureSpec.AT_MOST))
+                }
+            }.apply { addView(col) }
         }
 
         themedDialogWindow(
-            title = if (bestPct >= 80) "✅ Motif Ditemukan" else "⚠ Kurang Yakin",
-            icon = if (bestPct >= 80) IconView.Icon.CHECK else IconView.Icon.SPARKLE,
+            title = "",
+            icon = IconView.Icon.CHECK,
             widthDp = 300,
             body = body,
             actions = listOf(DialogAction("OK", style = 1))
         )
+    }
+
+    /** Tampilkan foto selayar penuh di atas dialog; tombol TUTUP untuk kembali. */
+    private fun showPhotoZoom(bmp: android.graphics.Bitmap, label: String) {
+        val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        val zoom = ZoomView(this, bmp)
+        root.addView(zoom, FrameLayout.LayoutParams(-1, -1))
+        // Penajaman hanya untuk tampilan; foto di database tidak diubah.
+        var sharp: android.graphics.Bitmap? = null
+        root.addView(TextView(this).apply {
+            text = "PERTAJAM"
+            textSize = 14f; gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            background = Ui.rect(Color.argb(170, 40, 40, 40), dp(12).toFloat())
+            setPadding(dp(32), dp(14), dp(32), dp(14))
+            setOnClickListener {
+                if (zoom.bitmap === bmp) {
+                    zoom.bitmap = sharp ?: ZoomView.sharpen(bmp).also { s -> sharp = s }
+                    text = "ASLI"
+                } else {
+                    zoom.bitmap = bmp
+                    text = "PERTAJAM"
+                }
+            }
+        }, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).also { it.bottomMargin = dp(112) })
+        root.addView(TextView(this).apply {
+            text = "$label  •  cubit / ketuk 2x untuk zoom"
+            textSize = 12f; gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setPadding(dp(12), dp(40), dp(12), dp(8))
+        }, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
+        root.addView(TextView(this).apply {
+            text = "TUTUP"
+            textSize = 14f; gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            background = Ui.rect(Color.argb(170, 40, 40, 40), dp(12).toFloat())
+            setPadding(dp(32), dp(14), dp(32), dp(14))
+            setOnClickListener { try { wm.removeView(root) } catch (_: Exception) {} }
+        }, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).also { it.bottomMargin = dp(48) })
+        val type = if (Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                   else WindowManager.LayoutParams.TYPE_PHONE
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT, type,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
+            PixelFormat.TRANSLUCENT
+        )
+        try { wm.addView(root, params) } catch (_: Exception) {}
+    }
+
+    /** Muat foto dari database dalam ukuran asli, lalu perbesar. */
+    private fun zoomMotifPhoto(entry: MotifEntry) {
+        val full = android.graphics.BitmapFactory.decodeFile(entry.photoFile) ?: return
+        showPhotoZoom(full, entry.name)
     }
 
     /** Daftar motif di database — tampil dengan thumbnail foto, tap salah satu untuk hapus. */
@@ -3916,6 +4065,8 @@ class ScannerService : Service() {
         }
         val sdf = java.text.SimpleDateFormat("dd MMM yyyy", Locale("id", "ID"))
         val thumbPx = dp(52)
+        // Diisi saat dialog dibuat, supaya dialog lama bisa ditutup setelah menghapus.
+        var closeDialog: (((() -> Unit)?) -> Unit)? = null
 
         val list = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -3945,7 +4096,7 @@ class ScannerService : Service() {
                 thumbBox.addView(
                     ImageView(this).apply {
                         scaleType = ImageView.ScaleType.CENTER_CROP
-                        setImageBitmap(bmp)
+                        showBright(bmp)
                     },
                     FrameLayout.LayoutParams(thumbPx, thumbPx)
                 )
@@ -3956,6 +4107,7 @@ class ScannerService : Service() {
                     FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER)
                 )
             }
+            thumbBox.setOnClickListener { it.haptic(); zoomMotifPhoto(entry) }
             row.addView(thumbBox, LinearLayout.LayoutParams(thumbPx, thumbPx))
 
             val col = LinearLayout(this).apply {
@@ -3975,6 +4127,31 @@ class ScannerService : Service() {
             })
             row.addView(col)
 
+            row.addView(TextView(this).apply {
+                text = "Ubah"
+                textSize = 12f
+                setTextColor(pal.accent)
+                setPadding(dp(8), dp(8), dp(8), dp(8))
+                setOnClickListener {
+                    it.haptic()
+                    showThemedInput(
+                        title = "Ubah Kode Motif", hint = entry.name,
+                        icon = IconView.Icon.LAYERS
+                    ) { value ->
+                        if (value.isBlank()) {
+                            showThemedInfo(title = "Kode kosong", message = "Isi kode motif terlebih dahulu.", icon = IconView.Icon.BOLT)
+                        } else scope.launch(Dispatchers.IO) {
+                            val error = MotifStore.renameMotif(this@ScannerService, entry.id, value)
+                            handler.post {
+                                closeDialog?.invoke {
+                                    showMotifDatabaseDialog()
+                                    if (error != null) showThemedInfo(title = "Gagal Mengubah", message = error, icon = IconView.Icon.BOLT)
+                                }
+                            }
+                        }
+                    }
+                }
+            })
             row.addView(
                 IconView(this, IconView.Icon.CLOSE, Ui.alpha(pal.text, 130), 2.2f),
                 LinearLayout.LayoutParams(dp(15), dp(15)).also { it.marginStart = dp(6) }
@@ -3993,8 +4170,12 @@ class ScannerService : Service() {
                     scope.launch(Dispatchers.IO) {
                         MotifStore.deleteMotif(this@ScannerService, entry.id)
                         handler.post {
+                            val err = MotifStore.lastSyncError(this@ScannerService)
                             android.widget.Toast.makeText(this@ScannerService, "Dihapus", android.widget.Toast.LENGTH_SHORT).show()
-                            showMotifDatabaseDialog() // refresh daftar
+                            closeDialog?.invoke {
+                                showMotifDatabaseDialog() // refresh daftar
+                                if (err != null) showThemedInfo(title = "⚠ Server", message = err, icon = IconView.Icon.BOLT)
+                            }
                         }
                     }
                 }
@@ -4019,9 +4200,9 @@ class ScannerService : Service() {
         themedDialogWindow(
             title = "Database Motif (${all.size})",
             icon = IconView.Icon.LAYERS,
-            message = "Tap salah satu untuk hapus.",
+            message = "Ketuk gambar untuk memperbesar, ketuk nama untuk hapus.",
             widthDp = 320,
-            body = { _ -> scroll },
+            body = { dismiss -> closeDialog = dismiss; scroll },
             actions = listOf(DialogAction("Tutup", style = 0))
         )
     }
@@ -5476,8 +5657,7 @@ Instruksi:
         handler.removeCallbacksAndMessages(null)
         voiceEnabled = false
         unmuteVoiceBeep()
-        try { scanningOverlay?.let { wm.removeView(it) } } catch (_: Exception) {}
-        scanningOverlay = null
+        hideScanningOverlay()
         try { notDetectedOverlay?.let { wm.removeView(it) } } catch (_: Exception) {}
         notDetectedOverlay = null
         tts?.stop(); tts?.shutdown()
