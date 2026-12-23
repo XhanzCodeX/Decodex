@@ -277,9 +277,12 @@ object MotifStore {
                 val existingIds = loadAll(ctx).map { it.id }.toMutableSet()
                 val all = loadAll(ctx).toMutableList()
                 var added = 0
+                var failedImports = 0
+                var firstImportError: String? = null
                 val serverIds = (0 until arr.length()).map { arr.getJSONObject(it).getString("id") }.toSet()
                 // Daftar kosong / terpotong (batas 1000 baris) jangan dipakai untuk menghapus.
-                if (arr.length() in 1..999) removeDeletedElsewhere(ctx, knownBefore, serverIds)
+                // Jangan hapus motif lokal hanya karena tidak terlihat pada respons server.
+                // Pemulihan harus mempertahankan salinan lokal.
                 markSynced(ctx, serverIds)
                 for (i in 0 until arr.length()) {
                     val o = arr.getJSONObject(i)
@@ -300,15 +303,15 @@ object MotifStore {
                     try {
                         val imgReq = Request.Builder().url(photoUrl).build()
                         http.newCall(imgReq).execute().use { imgResp ->
-                            if (!imgResp.isSuccessful) return@use
+                            if (!imgResp.isSuccessful) throw java.io.IOException("Unduh foto HTTP ${imgResp.code}")
                             imgResp.body?.byteStream()?.use { input ->
                                 FileOutputStream(localFile).use { out -> input.copyTo(out) }
                             }
                         }
-                        if (!localFile.exists() || localFile.length() == 0L) continue
+                        if (!localFile.exists() || localFile.length() == 0L) throw java.io.IOException("Foto kosong")
                         val bmp = android.graphics.BitmapFactory.decodeFile(localFile.absolutePath)
                         // Selalu hitung dari foto: hash di server bisa buatan algoritma versi lama.
-                        if (bmp == null) { localFile.delete(); continue }
+                        if (bmp == null) throw java.io.IOException("Foto tidak dapat dibaca")
                         val (localHash, localSig) = embed(ctx, bmp) to ""
                         all.add(
                             MotifEntry(
@@ -321,14 +324,17 @@ object MotifStore {
                         )
                         existingIds.add(id)
                         added++
-                    } catch (_: Exception) { /* satu motif gagal, lanjut yang lain */ }
+                    } catch (e: Exception) {
+                        failedImports++
+                        if (firstImportError == null) firstImportError = e.message ?: e.javaClass.simpleName
+                    }
                 }
                 if (added > 0) synchronized(lock) {
                     val current = loadAll(ctx)
                     val ids = current.map { it.id }.toSet() + deletedIds(ctx)
                     saveAll(ctx, current + all.takeLast(added).filter { it.id !in ids })
                 }
-                setLastSyncError(ctx, null)
+                setLastSyncError(ctx, if (failedImports > 0) "$failedImports motif gagal diimpor: $firstImportError" else null)
                 return added
             }
         } catch (e: Exception) {
