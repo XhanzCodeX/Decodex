@@ -8,7 +8,9 @@ import android.view.ScaleGestureDetector
 import android.view.View
 
 /** Lihat detail foto: cubit untuk zoom, geser untuk pindah, ketuk dua kali untuk zoom cepat. */
-class ZoomView(context: Context, private val bitmap: Bitmap) : View(context) {
+class ZoomView(context: Context, initial: Bitmap) : View(context) {
+    var bitmap: Bitmap = initial
+        set(value) { field = value; invalidate() }
     private val matrix2 = Matrix()
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
     private var scale = 1f
@@ -35,6 +37,30 @@ class ZoomView(context: Context, private val bitmap: Bitmap) : View(context) {
             return true
         }
     })
+
+    companion object {
+        /** Unsharp mask 3x3: menegaskan tepi serat. Detail yang hilang karena buram tidak bisa kembali. */
+        fun sharpen(src: Bitmap, amount: Float = 1.2f): Bitmap {
+            val w = src.width
+            val h = src.height
+            val input = IntArray(w * h)
+            src.getPixels(input, 0, w, 0, 0, w, h)
+            val out = input.copyOf()
+            for (y in 1 until h - 1) for (x in 1 until w - 1) {
+                val i = y * w + x
+                var result = 0xFF shl 24
+                for (shift in intArrayOf(16, 8, 0)) {
+                    var sum = 0
+                    for (dy in -1..1) for (dx in -1..1) sum += (input[i + dy * w + dx] shr shift) and 0xFF
+                    val c = (input[i] shr shift) and 0xFF
+                    val v = (c + amount * (c - sum / 9f)).toInt().coerceIn(0, 255)
+                    result = result or (v shl shift)
+                }
+                out[i] = result
+            }
+            return Bitmap.createBitmap(out, w, h, Bitmap.Config.ARGB_8888)
+        }
+    }
 
     private fun zoomTo(target: Float, fx: Float, fy: Float) {
         val next = target.coerceIn(1f, 8f)

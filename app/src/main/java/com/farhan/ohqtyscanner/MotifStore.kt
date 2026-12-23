@@ -166,7 +166,7 @@ object MotifStore {
     fun addMotif(ctx: Context, name: String, bitmap: Bitmap): MotifEntry {
         val id = UUID.randomUUID().toString()
         val file = File(photosDir(ctx), "$id.jpg")
-        FileOutputStream(file).use { out -> bitmap.compress(Bitmap.CompressFormat.JPEG, 85, out) }
+        FileOutputStream(file).use { out -> bitmap.compress(Bitmap.CompressFormat.JPEG, 93, out) }
         val (multiHash, multiSig) = embed(ctx, bitmap) to ""
         val entry = MotifEntry(
             id = id, name = name.trim().ifBlank { "Tanpa Nama" },
@@ -377,7 +377,7 @@ object MotifStore {
                     android.graphics.BitmapFactory.decodeStream(stream)
                 } ?: continue
                 val photoFile = File(photosDir(ctx), "$id.jpg")
-                FileOutputStream(photoFile).use { out -> bmp.compress(Bitmap.CompressFormat.JPEG, 85, out) }
+                FileOutputStream(photoFile).use { out -> bmp.compress(Bitmap.CompressFormat.JPEG, 93, out) }
                 val (seedHash, seedSig) = embed(ctx, bmp) to ""
                 all.add(
                     MotifEntry(

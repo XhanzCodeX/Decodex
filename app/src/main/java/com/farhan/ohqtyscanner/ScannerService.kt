@@ -3729,7 +3729,7 @@ class ScannerService : Service() {
                 // Luruskan dulu sesuai tag EXIF (lihat catatan di atas) SEBELUM diperkecil,
                 // supaya hitungan longSide/scaleF di bawah pakai lebar-tinggi yang sudah benar.
                 val rawBmp = rotateBitmapIfNeeded(decodedBmp, exifOrientationDegrees(uri))
-                val maxDim = if (purpose.startsWith("motif_")) 1600 else 800
+                val maxDim = if (purpose.startsWith("motif_")) 3000 else 800
                 val longSide = maxOf(rawBmp.width, rawBmp.height)
                 val scaleF = if (longSide > maxDim) maxDim.toFloat() / longSide else 1f
                 val bmp = if (scaleF < 1f) {
@@ -3763,10 +3763,11 @@ class ScannerService : Service() {
                 DialogAction("Pakai", style = 1, action = {
                     val c = view.cropped()
                     val side = maxOf(c.width, c.height)
-                    onPicked(
-                        if (side <= 800) c
-                        else MotifStore.smoothDownscale(c, maxOf(1, c.width * 800 / side), maxOf(1, c.height * 800 / side))
-                    )
+                    val sized =
+                        if (side <= 1600) c
+                        else MotifStore.smoothDownscale(c, maxOf(1, c.width * 1600 / side), maxOf(1, c.height * 1600 / side))
+                    // Otomatis dipertajam, baik saat daftar maupun scan supaya perbandingannya setara.
+                    onPicked(ZoomView.sharpen(sized, 0.8f))
                 })
             )
         )
@@ -3962,7 +3963,26 @@ class ScannerService : Service() {
     /** Tampilkan foto selayar penuh di atas dialog; tombol TUTUP untuk kembali. */
     private fun showPhotoZoom(bmp: android.graphics.Bitmap, label: String) {
         val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
-        root.addView(ZoomView(this, bmp), FrameLayout.LayoutParams(-1, -1))
+        val zoom = ZoomView(this, bmp)
+        root.addView(zoom, FrameLayout.LayoutParams(-1, -1))
+        // Penajaman hanya untuk tampilan; foto di database tidak diubah.
+        var sharp: android.graphics.Bitmap? = null
+        root.addView(TextView(this).apply {
+            text = "PERTAJAM"
+            textSize = 14f; gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            background = Ui.rect(Color.argb(170, 40, 40, 40), dp(12).toFloat())
+            setPadding(dp(32), dp(14), dp(32), dp(14))
+            setOnClickListener {
+                if (zoom.bitmap === bmp) {
+                    zoom.bitmap = sharp ?: ZoomView.sharpen(bmp).also { s -> sharp = s }
+                    text = "ASLI"
+                } else {
+                    zoom.bitmap = bmp
+                    text = "PERTAJAM"
+                }
+            }
+        }, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).also { it.bottomMargin = dp(112) })
         root.addView(TextView(this).apply {
             text = "$label  •  cubit / ketuk 2x untuk zoom"
             textSize = 12f; gravity = Gravity.CENTER
