@@ -3729,7 +3729,7 @@ class ScannerService : Service() {
                 // Luruskan dulu sesuai tag EXIF (lihat catatan di atas) SEBELUM diperkecil,
                 // supaya hitungan longSide/scaleF di bawah pakai lebar-tinggi yang sudah benar.
                 val rawBmp = rotateBitmapIfNeeded(decodedBmp, exifOrientationDegrees(uri))
-                val maxDim = 800
+                val maxDim = if (purpose.startsWith("motif_")) 1600 else 800
                 val longSide = maxOf(rawBmp.width, rawBmp.height)
                 val scaleF = if (longSide > maxDim) maxDim.toFloat() / longSide else 1f
                 val bmp = if (scaleF < 1f) {
@@ -3739,14 +3739,37 @@ class ScannerService : Service() {
                 } else rawBmp
                 handler.post {
                     when (purpose) {
-                        "motif_add" -> promptMotifName(bmp)
-                        "motif_match" -> showMotifMatchResult(bmp)
+                        "motif_add" -> pickMotifArea(bmp) { promptMotifName(it) }
+                        "motif_match" -> pickMotifArea(bmp) { showMotifMatchResult(it) }
                     }
                 }
             } catch (e: Exception) {
                 handler.post { android.widget.Toast.makeText(this@ScannerService, "Gagal memuat foto: ${e.message}", android.widget.Toast.LENGTH_SHORT).show() }
             }
         }
+    }
+
+    /** Minta pengguna menandai bagian motifnya, supaya tangan & latar tidak ikut dibandingkan. */
+    private fun pickMotifArea(bmp: android.graphics.Bitmap, onPicked: (android.graphics.Bitmap) -> Unit) {
+        val view = CropView(this, bmp, (resources.displayMetrics.heightPixels * 0.5).toInt())
+        themedDialogWindow(
+            title = "Pilih Area Motif",
+            icon = IconView.Icon.LAYERS,
+            message = "Kotak hanya berisi motif. Geser kotaknya, tarik sudutnya.",
+            widthDp = 320,
+            body = { _ -> view },
+            actions = listOf(
+                DialogAction("Batal", style = 0),
+                DialogAction("Pakai", style = 1, action = {
+                    val c = view.cropped()
+                    val side = maxOf(c.width, c.height)
+                    onPicked(
+                        if (side <= 800) c
+                        else MotifStore.smoothDownscale(c, maxOf(1, c.width * 800 / side), maxOf(1, c.height * 800 / side))
+                    )
+                })
+            )
+        )
     }
 
     /** Dialog isi nama/kode motif, lalu simpan ke database offline (tanpa AI). */
@@ -3792,7 +3815,7 @@ class ScannerService : Service() {
     private fun showMotifMatchResult(bmp: android.graphics.Bitmap) {
         scope.launch(Dispatchers.IO) {
             val matches = try {
-                MotifStore.findMatches(this@ScannerService, bmp, topN = 3)
+                MotifStore.findMatches(this@ScannerService, bmp, topN = 5)
             } catch (e: Exception) {
                 handler.post { showThemedInfo(title = "Scan Gagal", message = "${e.message}", icon = IconView.Icon.BOLT) }
                 return@launch
@@ -3880,8 +3903,8 @@ class ScannerService : Service() {
             })
 
             // ── Kandidat lain (kalau ada) ─────────────────────────────────
-            // Kandidat di bawah 60% tidak relevan, jangan ditampilkan.
-            val others = matches.drop(1).filter { MotifStore.similarityPercent(it.second) >= 60 }
+            // Persen bisa meleset, jadi 4 kandidat berikutnya ditampilkan bergambar.
+            val others = matches.drop(1)
             if (others.isNotEmpty()) {
                 col.addView(View(this).apply {
                     layoutParams = LinearLayout.LayoutParams(-1, dp(1)).also { it.topMargin = dp(12); it.bottomMargin = dp(8) }
@@ -3894,8 +3917,18 @@ class ScannerService : Service() {
                     layoutParams = LinearLayout.LayoutParams(-1, -2).also { it.bottomMargin = dp(4) }
                 })
                 others.forEach { (m, dist) ->
-                    col.addView(TextView(this).apply {
-                        text = "•  ${m.name}  (${MotifStore.similarityPercent(dist)}%)"
+                    val row = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(0, dp(3), 0, dp(3))
+                    }
+                    row.addView(ImageView(this).apply {
+                        scaleType = ImageView.ScaleType.CENTER_CROP
+                        setImageBitmap(decodeSampledBitmap(m.photoFile, dp(48), dp(48)))
+                    }, LinearLayout.LayoutParams(dp(48), dp(48)).also { it.marginEnd = dp(10) })
+                    col.addView(row)
+                    row.addView(TextView(this).apply {
+                        text = "${m.name}  (${MotifStore.similarityPercent(dist)}%)"
                         textSize = 11.5f
                         setTextColor(Ui.alpha(pal.text, 190))
                         setPadding(0, dp(2), 0, dp(2))

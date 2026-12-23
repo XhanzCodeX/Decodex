@@ -88,7 +88,7 @@ object MotifStore {
     // menghukum semua kandidat rata.
     // v10: pengecilan foto bertahap (anti-aliasing), scan dicoba di 4 rotasi, dan hash
     // dari server tidak dipakai lagi (selalu dihitung ulang dari foto).
-    private const val ALGO_VERSION = 11 // v11: image embedding (MediaPipe MobileNetV3)
+    private const val ALGO_VERSION = 12 // v12: potongan persegi. v11: image embedding (MediaPipe MobileNetV3)
     private const val KEY_ALGO_VERSION = "hash_algo_version"
     private const val ASSET_DIR = "motifs"
     private const val ASSET_MANIFEST = "motifs/motifs.json"
@@ -437,19 +437,14 @@ object MotifStore {
     private class ScanView(val vectors: List<FloatArray>, val color: DoubleArray, val texture: Double)
 
     fun findMatches(ctx: Context, bitmap: Bitmap, topN: Int = 3): List<Pair<MotifEntry, Int>> {
-        // Sampel kecil yang dipegang tangan cuma mengisi sebagian foto, jadi selain foto
-        // utuh dicoba juga potongan tengahnya. Tiap potongan dicoba di 4 arah.
-        val views = listOf(1f, 0.7f, 0.55f, 0.35f).map { fraction ->
-            val side = (minOf(bitmap.width, bitmap.height) * fraction).toInt().coerceAtLeast(1)
-            val crop = if (fraction == 1f) bitmap else Bitmap.createBitmap(
-                bitmap, (bitmap.width - side) / 2, (bitmap.height - side) / 2, side, side
-            )
+        // Foto sudah dipotong pengguna ke area motif; dicoba di 4 arah.
+        val views = listOf(
             ScanView(
-                listOf(0, 90, 180, 270).flatMap { parse(embed(ctx, rotate(crop, it), withCenter = false)) },
-                meanLab(crop),
-                texture(crop)
+                listOf(0, 90, 180, 270).flatMap { parse(embed(ctx, rotate(bitmap, it))) },
+                meanLab(bitmap),
+                texture(bitmap)
             )
-        }
+        )
         return loadAll(ctx)
             .map { m ->
                 val refs = parse(m.hash)
@@ -553,12 +548,24 @@ object MotifStore {
         throw IllegalStateException("Model motif tidak bisa dimuat", e)
     }
 
-    /** Embedding foto utuh + bagian tengahnya, disimpan sebagai "a,b,c|d,e,f". */
+    /**
+     * Sampel memanjang dipecah jadi beberapa persegi (kiri, tengah, kanan) supaya
+     * seratnya tidak gepeng saat masuk model. Disimpan sebagai "a,b,c|d,e,f".
+     */
     @Synchronized
-    private fun embed(ctx: Context, bitmap: Bitmap, withCenter: Boolean = true): String {
-        val side = (minOf(bitmap.width, bitmap.height) * 0.7f).toInt().coerceAtLeast(1)
-        val center = Bitmap.createBitmap(bitmap, (bitmap.width - side) / 2, (bitmap.height - side) / 2, side, side)
-        return (if (withCenter) listOf(bitmap, center) else listOf(bitmap)).joinToString("|") { bmp ->
+    private fun embed(ctx: Context, bitmap: Bitmap): String {
+        val w = bitmap.width
+        val h = bitmap.height
+        val side = minOf(w, h)
+        val tiles = if (maxOf(w, h) < side * 1.3f) {
+            val c = (side * 0.7f).toInt().coerceAtLeast(1)
+            listOf(bitmap, Bitmap.createBitmap(bitmap, (w - c) / 2, (h - c) / 2, c, c))
+        } else {
+            listOf(0f, 0.5f, 1f).map { p ->
+                Bitmap.createBitmap(bitmap, ((w - side) * p).toInt(), ((h - side) * p).toInt(), side, side)
+            }
+        }
+        return tiles.joinToString("|") { bmp ->
             val argb = bmp.copy(Bitmap.Config.ARGB_8888, false)
             embedder(ctx).embed(BitmapImageBuilder(argb).build())
                 .embeddingResult().embeddings()[0].floatEmbedding().joinToString(",")
