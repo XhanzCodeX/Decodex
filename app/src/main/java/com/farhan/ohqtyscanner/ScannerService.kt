@@ -3723,8 +3723,17 @@ class ScannerService : Service() {
         scope.launch(Dispatchers.IO) {
             try {
                 val input = contentResolver.openInputStream(uri) ?: throw Exception("Tidak bisa membaca foto")
-                val decodedBmp = android.graphics.BitmapFactory.decodeStream(input)
-                input.close()
+                // Baca ukurannya dulu, supaya foto raksasa langsung dibaca dalam versi kecil.
+                val limit = if (purpose.startsWith("motif_")) 3000 else 1600
+                val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                input.use { android.graphics.BitmapFactory.decodeStream(it, null, bounds) }
+                var sample = 1
+                while (maxOf(bounds.outWidth, bounds.outHeight) / sample > limit) sample *= 2
+                val decodedBmp = contentResolver.openInputStream(uri)?.use {
+                    android.graphics.BitmapFactory.decodeStream(
+                        it, null, android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
+                    )
+                }
                 if (decodedBmp == null) throw Exception("Format foto tidak didukung")
                 // Luruskan dulu sesuai tag EXIF (lihat catatan di atas) SEBELUM diperkecil,
                 // supaya hitungan longSide/scaleF di bawah pakai lebar-tinggi yang sudah benar.
@@ -3743,6 +3752,8 @@ class ScannerService : Service() {
                         "motif_match" -> pickMotifArea(bmp) { showMotifMatchResult(it) }
                     }
                 }
+            } catch (e: OutOfMemoryError) {
+                handler.post { android.widget.Toast.makeText(this@ScannerService, "Memori HP tidak cukup untuk foto ini, coba foto ulang.", android.widget.Toast.LENGTH_LONG).show() }
             } catch (e: Exception) {
                 handler.post { android.widget.Toast.makeText(this@ScannerService, "Gagal memuat foto: ${e.message}", android.widget.Toast.LENGTH_SHORT).show() }
             }
@@ -3767,7 +3778,11 @@ class ScannerService : Service() {
                         if (side <= 1600) c
                         else MotifStore.smoothDownscale(c, maxOf(1, c.width * 1600 / side), maxOf(1, c.height * 1600 / side))
                     // Otomatis dipertajam, baik saat daftar maupun scan supaya perbandingannya setara.
-                    onPicked(ZoomView.sharpen(sized, 0.8f))
+                    // Di latar belakang supaya layar tidak macet saat foto besar diproses.
+                    scope.launch(Dispatchers.IO) {
+                        val sharp = ZoomView.sharpen(sized, 0.8f)
+                        handler.post { onPicked(sharp) }
+                    }
                 })
             )
         )
@@ -3868,7 +3883,7 @@ class ScannerService : Service() {
                     if (bitmap != null) {
                         box.addView(ImageView(this@ScannerService).apply {
                             scaleType = ImageView.ScaleType.CENTER_CROP
-                            setImageBitmap(bitmap)
+                            showBright(bitmap)
                         }, FrameLayout.LayoutParams(thumbPx, thumbPx))
                     } else {
                         box.addView(IconView(this@ScannerService, IconView.Icon.LAYERS, Ui.alpha(pal.accent, 150)),
@@ -3896,7 +3911,7 @@ class ScannerService : Service() {
 
             // ── Persentase kemiripan ──────────────────────────────────────
             col.addView(TextView(this).apply {
-                text = "$bestPct% MIRIP"
+                text = if (bestPct >= 60) best.first.name else "Terdekat: ${best.first.name}"
                 textSize = 16f; gravity = Gravity.CENTER
                 setTextColor(pal.accent)
                 typeface = android.graphics.Typeface.create("monospace", android.graphics.Typeface.BOLD)
@@ -3913,7 +3928,7 @@ class ScannerService : Service() {
                     background = Ui.rect(Ui.alpha(pal.text, 18), 0f)
                 })
                 col.addView(TextView(this).apply {
-                    text = "KANDIDAT LAIN"; textSize = 9f
+                    text = "KEMUNGKINAN LAIN"; textSize = 9f
                     setTextColor(Ui.alpha(pal.text, 140)); letterSpacing = .16f
                     typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
                     layoutParams = LinearLayout.LayoutParams(-1, -2).also { it.bottomMargin = dp(4) }
@@ -3926,12 +3941,12 @@ class ScannerService : Service() {
                     }
                     row.addView(ImageView(this).apply {
                         scaleType = ImageView.ScaleType.CENTER_CROP
-                        setImageBitmap(decodeSampledBitmap(m.photoFile, dp(48), dp(48)))
+                        showBright(decodeSampledBitmap(m.photoFile, dp(48), dp(48)))
                         setOnClickListener { it.haptic(); zoomMotifPhoto(m) }
                     }, LinearLayout.LayoutParams(dp(48), dp(48)).also { it.marginEnd = dp(10) })
                     col.addView(row)
                     row.addView(TextView(this).apply {
-                        text = "${m.name}  (${MotifStore.similarityPercent(dist)}%)"
+                        text = m.name
                         textSize = 11.5f
                         setTextColor(Ui.alpha(pal.text, 190))
                         setPadding(0, dp(2), 0, dp(2))
@@ -3947,12 +3962,16 @@ class ScannerService : Service() {
             }.apply { addView(col) }
         }
 
-        // Kalau dua kandidat teratas hampir seri, jangan klaim ditemukan.
-        val sure = bestPct >= 90 &&
-            (matches.size < 2 || bestPct - MotifStore.similarityPercent(matches[1].second) >= 4)
+        // Yakin: skornya tinggi, atau cukup tinggi dan jauh di atas motif berikutnya.
+        val lead = if (matches.size < 2) 0 else bestPct - MotifStore.similarityPercent(matches[1].second)
+        val sure = (bestPct >= 90 && (matches.size < 2 || lead >= 4)) || (bestPct >= 60 && lead >= 15)
 
         themedDialogWindow(
-            title = if (sure) "✅ Motif Ditemukan" else "⚠ Kurang Yakin",
+            title = when {
+                sure -> "✅ Ini Motif ${best.first.name}"
+                bestPct >= 60 -> "Mungkin ${best.first.name} — Cek Gambar"
+                else -> "Tidak Ada yang Cocok"
+            },
             icon = if (sure) IconView.Icon.CHECK else IconView.Icon.SPARKLE,
             widthDp = 300,
             body = body,
@@ -4058,7 +4077,7 @@ class ScannerService : Service() {
                 thumbBox.addView(
                     ImageView(this).apply {
                         scaleType = ImageView.ScaleType.CENTER_CROP
-                        setImageBitmap(bmp)
+                        showBright(bmp)
                     },
                     FrameLayout.LayoutParams(thumbPx, thumbPx)
                 )

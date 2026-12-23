@@ -145,6 +145,25 @@ object MotifStore {
     private fun deletedIds(ctx: Context): Set<String> =
         prefs(ctx).getStringSet(KEY_DELETED, emptySet()).orEmpty()
 
+    // Id yang pernah ada di server. Kalau kemudian hilang dari server, berarti dihapus
+    // dari HP lain, jadi ikut dihapus di sini. Motif yang belum pernah terupload aman.
+    private const val KEY_SYNCED = "synced_ids"
+    private fun syncedIds(ctx: Context): Set<String> =
+        prefs(ctx).getStringSet(KEY_SYNCED, emptySet()).orEmpty()
+    private fun markSynced(ctx: Context, ids: Collection<String>) = synchronized(lock) {
+        prefs(ctx).edit().putStringSet(KEY_SYNCED, syncedIds(ctx) + ids).apply()
+    }
+
+    private fun removeDeletedElsewhere(ctx: Context, knownBefore: Set<String>, serverIds: Set<String>) =
+        synchronized(lock) {
+            val all = loadAll(ctx)
+            val gone = all.filter { it.id in knownBefore && it.id !in serverIds }
+            if (gone.isNotEmpty()) {
+                gone.forEach { try { File(it.photoFile).delete() } catch (_: Exception) {} }
+                saveAll(ctx, all - gone.toSet())
+            }
+        }
+
     private const val KEY_LAST_SYNC_ERROR = "last_sync_error"
 
     /** Pesan error sinkron terakhir (upload/download/delete), buat ditampilkan ke pengguna. Null = baik-baik saja. */
@@ -176,6 +195,7 @@ object MotifStore {
         synchronized(lock) { saveAll(ctx, loadAll(ctx) + entry) }
         try {
             uploadToServer(entry, file)
+            markSynced(ctx, listOf(entry.id))
             setLastSyncError(ctx, null)
         } catch (e: Exception) {
             // Tersimpan lokal tetap aman, tapi TIDAK ada di server — kalau HP ini
@@ -193,7 +213,13 @@ object MotifStore {
             saveAll(ctx, all - target)
             prefs(ctx).edit().putStringSet(KEY_DELETED, deletedIds(ctx) + id).apply()
         }
-        try { deleteFromServer(id); setLastSyncError(ctx, null) } catch (e: Exception) {
+        try {
+            val removed = deleteFromServer(id)
+            setLastSyncError(
+                ctx,
+                if (!removed && id in syncedIds(ctx)) "Server tidak menghapus motif ini. Cek izin hapus (RLS) Supabase." else null
+            )
+        } catch (e: Exception) {
             setLastSyncError(ctx, "Hapus di server gagal: ${e.message ?: "tidak diketahui"}")
         }
     }
@@ -206,6 +232,8 @@ object MotifStore {
      * dan mencatat error lewat lastSyncError() kalau gagal (bukan diam-diam).
      */
     fun syncFromServer(ctx: Context): Int {
+        // Diambil sebelum minta daftar: motif yang baru diupload saat menunggu tidak ikut terhapus.
+        val knownBefore = syncedIds(ctx)
         try {
             val req = Request.Builder()
                 .url("$SUPABASE_URL/rest/v1/motifs?select=*")
@@ -222,6 +250,10 @@ object MotifStore {
                 val existingIds = loadAll(ctx).map { it.id }.toMutableSet()
                 val all = loadAll(ctx).toMutableList()
                 var added = 0
+                val serverIds = (0 until arr.length()).map { arr.getJSONObject(it).getString("id") }.toSet()
+                // Daftar kosong / terpotong (batas 1000 baris) jangan dipakai untuk menghapus.
+                if (arr.length() in 1..999) removeDeletedElsewhere(ctx, knownBefore, serverIds)
+                markSynced(ctx, serverIds)
                 for (i in 0 until arr.length()) {
                     val o = arr.getJSONObject(i)
                     val id = o.getString("id")
@@ -257,7 +289,7 @@ object MotifStore {
                 if (added > 0) synchronized(lock) {
                     val current = loadAll(ctx)
                     val ids = current.map { it.id }.toSet() + deletedIds(ctx)
-                    saveAll(ctx, current + all.filter { it.id !in ids }.takeLast(added))
+                    saveAll(ctx, current + all.takeLast(added).filter { it.id !in ids })
                 }
                 setLastSyncError(ctx, null)
                 return added
@@ -319,6 +351,7 @@ object MotifStore {
      * di-upsert (ditimpa dengan data sama), bukan dobel atau error.
      */
     fun pushAllLocalToServer(ctx: Context): PushResult {
+        syncFromServer(ctx) // buang dulu yang sudah dihapus dari HP lain, supaya tidak hidup lagi
         val all = loadAll(ctx)
         var success = 0
         var lastError: String? = null
@@ -330,6 +363,7 @@ object MotifStore {
                     continue
                 }
                 uploadToServer(entry, file)
+                markSynced(ctx, listOf(entry.id))
                 success++
             } catch (e: Exception) {
                 lastError = "${entry.name}: ${e.message ?: "tidak diketahui"}"
@@ -339,19 +373,25 @@ object MotifStore {
         return PushResult(total = all.size, success = success, lastError = lastError)
     }
 
-    private fun deleteFromServer(id: String) {
+    /** true kalau ada baris yang benar-benar terhapus (RLS bisa menolak diam-diam). */
+    private fun deleteFromServer(id: String): Boolean {
         val delRow = Request.Builder()
             .url("$SUPABASE_URL/rest/v1/motifs?id=eq.$id")
             .addHeader("apikey", SUPABASE_KEY)
+            .addHeader("Prefer", "return=representation")
             .delete()
             .build()
-        http.newCall(delRow).execute().use { it.requireSuccessful("Hapus data motif") }
+        val removed = http.newCall(delRow).execute().use {
+            it.requireSuccessful("Hapus data motif")
+            JSONArray(it.body?.string() ?: "[]").length() > 0
+        }
         val delFile = Request.Builder()
             .url("$SUPABASE_URL/storage/v1/object/$BUCKET/$id.jpg")
             .addHeader("apikey", SUPABASE_KEY)
             .delete()
             .build()
-        http.newCall(delFile).execute().use { it.requireSuccessful("Hapus foto") }
+        if (removed) http.newCall(delFile).execute().use { it.requireSuccessful("Hapus foto") }
+        return removed
     }
 
     /**
@@ -436,6 +476,17 @@ object MotifStore {
 
     private class ScanView(val vectors: List<FloatArray>, val color: DoubleArray, val texture: Double)
 
+    /** Untuk ukur warna & tekstur cukup versi kecil, supaya hemat memori saat database besar. */
+    private fun decodeSmall(path: String): Bitmap? {
+        val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        android.graphics.BitmapFactory.decodeFile(path, bounds)
+        var sample = 1
+        while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 800) sample *= 2
+        return android.graphics.BitmapFactory.decodeFile(
+            path, android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
+        )
+    }
+
     fun findMatches(ctx: Context, bitmap: Bitmap, topN: Int = 3): List<Pair<MotifEntry, Int>> {
         // Foto sudah dipotong pengguna ke area motif; dicoba di 4 arah.
         val views = listOf(
@@ -448,7 +499,7 @@ object MotifStore {
         return loadAll(ctx)
             .map { m ->
                 val refs = parse(m.hash)
-                val photo = android.graphics.BitmapFactory.decodeFile(m.photoFile)
+                val photo = decodeSmall(m.photoFile)
                 val refColor = photo?.let { meanLab(it) }
                 val refTexture = photo?.let { texture(it) } ?: 0.0
                 val gap = views.minOf { v ->
