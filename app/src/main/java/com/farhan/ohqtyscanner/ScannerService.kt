@@ -3436,7 +3436,7 @@ class ScannerService : Service() {
         val type = if (Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
                    else WindowManager.LayoutParams.TYPE_PHONE
         val baseW = menuBaseWidth()
-        val count = MotifStore.loadAll(this).size
+        val count = motifGroups().size
 
         val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
@@ -3468,7 +3468,7 @@ class ScannerService : Service() {
         })
         val syncErr = MotifStore.lastSyncError(this)
         titleCol.addView(TextView(this).apply {
-            text = if (syncErr != null) "⚠ SERVER BERMASALAH · $count MOTIF LOKAL" else "ONLINE + OFFLINE · $count MOTIF"
+            text = if (syncErr != null) "⚠ SERVER BERMASALAH · $count KODE LOKAL" else "ONLINE + OFFLINE · $count KODE"
             textSize = 9f
             setTextColor(if (syncErr != null) Color.rgb(255, 150, 90) else Ui.alpha(accent, 170))
             letterSpacing = .14f
@@ -3557,13 +3557,14 @@ class ScannerService : Service() {
                             added > 0 -> "$added motif baru berhasil ditarik dari server."
                             else -> "Server terhubung dengan baik — tidak ada motif baru dari HP lain."
                         }
-                        dismissMotifPanel(content) {
+                        val show = {
                             showThemedInfo(
                                 title = if (err != null) "⚠ Sinkron Gagal" else "✅ Sinkron Selesai",
                                 message = msg,
                                 icon = if (err != null) IconView.Icon.RESET else IconView.Icon.CHECK
                             )
                         }
+                        if (motifPanelRoot != null) dismissMotifPanel(content) { show() } else show()
                     }
                 }
             },
@@ -3584,13 +3585,14 @@ class ScannerService : Service() {
                             "Semua ${result.total} motif berhasil ter-backup ke server."
                         else
                             "${result.success}/${result.total} berhasil.\nGagal: ${result.lastError ?: "tidak diketahui"}"
-                        dismissMotifPanel(content) {
+                        val show = {
                             showThemedInfo(
                                 title = if (ok) "✅ Upload Selesai" else "⚠ Sebagian Gagal",
                                 message = msg,
                                 icon = if (ok) IconView.Icon.CHECK else IconView.Icon.BOLT
                             )
                         }
+                        if (motifPanelRoot != null) dismissMotifPanel(content) { show() } else show()
                     }
                 }
             },
@@ -3734,6 +3736,11 @@ class ScannerService : Service() {
                         it, null, android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
                     )
                 }
+                // Foto jepretan sementara (beberapa MB) tidak dibiarkan menumpuk.
+                if (uri.authority == "$packageName.fileprovider" && decodedBmp != null) {
+                    // EXIF masih dibaca di bawah, jadi penghapusan ditunda sebentar.
+                    handler.postDelayed({ try { contentResolver.delete(uri, null, null) } catch (_: Exception) {} }, 10_000)
+                }
                 if (decodedBmp == null) throw Exception("Format foto tidak didukung")
                 // Luruskan dulu sesuai tag EXIF (lihat catatan di atas) SEBELUM diperkecil,
                 // supaya hitungan longSide/scaleF di bawah pakai lebar-tinggi yang sudah benar.
@@ -3830,12 +3837,30 @@ class ScannerService : Service() {
     /** Cocokkan foto ke database lokal (hamming distance), tampilkan hasil terbaik. */
     private fun showMotifMatchResult(bmp: android.graphics.Bitmap) {
         var closeLoading: (((() -> Unit)?) -> Unit)? = null
+        val pal = currentPal()
+        val total = motifGroups().size
         themedDialogWindow(
-            title = "Memindai Motif…",
-            icon = IconView.Icon.SPARKLE,
-            message = "Tunggu sebentar.",
+            title = "",
             widthDp = 260,
-            body = { dismiss -> closeLoading = dismiss; android.widget.ProgressBar(this) }
+            body = { dismiss ->
+                closeLoading = dismiss
+                LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    gravity = Gravity.CENTER_HORIZONTAL
+                    addView(ScanAnimView(this@ScannerService, bmp, pal.accent),
+                        LinearLayout.LayoutParams(dp(180), dp(180)))
+                    addView(TextView(this@ScannerService).apply {
+                        text = "MEMINDAI MOTIF"; textSize = 13f; letterSpacing = .14f
+                        setTextColor(pal.accent)
+                        typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
+                        gravity = Gravity.CENTER
+                    }, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(14) })
+                    addView(TextView(this@ScannerService).apply {
+                        text = "Mencocokkan dengan $total kode di database"; textSize = 11f
+                        setTextColor(Ui.alpha(pal.text, 150)); gravity = Gravity.CENTER
+                    }, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(4); it.bottomMargin = dp(4) })
+                }
+            }
         )
         fun closeThen(next: () -> Unit) {
             val close = closeLoading
@@ -4050,165 +4075,174 @@ class ScannerService : Service() {
         showPhotoZoom(full, entry.name)
     }
 
-    /** Daftar motif di database — tampil dengan thumbnail foto, tap salah satu untuk hapus. */
+    /** Daftar kode motif di database: satu baris per kode, ketuk untuk lihat semua fotonya. */
     private fun showMotifDatabaseDialog() {
-        val all = MotifStore.loadAll(this)
-        val pal = currentPal()
-        if (all.isEmpty()) {
-            showThemedInfo(
-                title = "Database Motif",
-                message = "Belum ada motif tersimpan.",
-                icon = IconView.Icon.LAYERS
-            )
+        val groups = motifGroups()
+        if (groups.isEmpty()) {
+            showThemedInfo(title = "Database Kosong", message = "Belum ada motif tersimpan.", icon = IconView.Icon.LAYERS)
             return
         }
-        val sdf = java.text.SimpleDateFormat("dd MMM yyyy", Locale("id", "ID"))
-        val thumbPx = dp(52)
-        // Diisi saat dialog dibuat, supaya dialog lama bisa ditutup setelah menghapus.
+        val pal = currentPal()
         var closeDialog: (((() -> Unit)?) -> Unit)? = null
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val sdf = java.text.SimpleDateFormat("d MMM yyyy", Locale("id"))
 
-        val list = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-            setPadding(dp(6), dp(6), dp(6), dp(6))
-        }
-
-        all.forEachIndexed { idx, entry ->
+        groups.forEachIndexed { i, entries ->
+            val first = entries.first()
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(8), dp(8), dp(8), dp(8))
-                isClickable = true; isFocusable = true
-                background = Ui.ripple(
-                    Ui.alpha(pal.accent, 60),
-                    Ui.rect(Ui.alpha(pal.surfaceHi, 170), dp(12).toFloat()),
-                    dp(12).toFloat()
-                )
-                layoutParams = LinearLayout.LayoutParams(-1, -2).also { if (idx > 0) it.topMargin = dp(6) }
+                setPadding(dp(8), dp(8), dp(12), dp(8))
+                background = Ui.rect(Ui.alpha(pal.text, 12), dp(14).toFloat(), Ui.alpha(pal.accent, 45), dp(1))
+                isClickable = true
             }
-
-            val thumbBox = FrameLayout(this).apply {
-                background = Ui.rect(Ui.alpha(pal.accent, 26), dp(10).toFloat())
-            }
-            val bmp = decodeSampledBitmap(entry.photoFile, thumbPx, thumbPx)
-            if (bmp != null) {
-                thumbBox.addView(
-                    ImageView(this).apply {
-                        scaleType = ImageView.ScaleType.CENTER_CROP
-                        showBright(bmp)
-                    },
-                    FrameLayout.LayoutParams(thumbPx, thumbPx)
-                )
-            } else {
-                // Foto gak kebaca dari disk (misal belum sempat ke-sync) — tampilkan ikon placeholder.
-                thumbBox.addView(
-                    IconView(this, IconView.Icon.LAYERS, Ui.alpha(pal.accent, 160)),
-                    FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER)
-                )
-            }
-            thumbBox.setOnClickListener { it.haptic(); zoomMotifPhoto(entry) }
-            row.addView(thumbBox, LinearLayout.LayoutParams(thumbPx, thumbPx))
-
-            val col = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                layoutParams = LinearLayout.LayoutParams(0, -2, 1f).also { it.marginStart = dp(12) }
-            }
+            row.addView(motifThumb(first, dp(56)), LinearLayout.LayoutParams(dp(56), dp(56)))
+            val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
             col.addView(TextView(this).apply {
-                text = entry.name; textSize = 13.5f
+                text = first.name; textSize = 14.5f; maxLines = 1
                 setTextColor(pal.text)
                 typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
-                maxLines = 1
             })
             col.addView(TextView(this).apply {
-                text = sdf.format(java.util.Date(entry.addedAt)); textSize = 10f
+                text = "${entries.size} foto  •  ${sdf.format(java.util.Date(entries.maxOf { it.addedAt }))}"
+                textSize = 10.5f
                 setTextColor(Ui.alpha(pal.text, 140))
                 setPadding(0, dp(3), 0, 0)
             })
-            row.addView(col)
-
-            row.addView(
-                IconView(this, IconView.Icon.CLOSE, Ui.alpha(pal.text, 130), 2.2f),
-                LinearLayout.LayoutParams(dp(15), dp(15)).also { it.marginStart = dp(6) }
-            )
-
+            row.addView(col, LinearLayout.LayoutParams(0, -2, 1f).also { it.marginStart = dp(12) })
+            row.addView(IconView(this, IconView.Icon.CHEVRON, Ui.alpha(pal.accent, 200), 2.2f),
+                LinearLayout.LayoutParams(dp(14), dp(14)))
             row.pressable(0.97f)
-            val confirmDelete = {
-                showThemedConfirm(
-                    title = "Hapus Motif?",
-                    message = "Hapus \"${entry.name}\" dari database?",
-                    icon = IconView.Icon.CLOSE,
-                    confirmLabel = "Hapus",
-                    danger = true
-                ) {
-                    scope.launch(Dispatchers.IO) {
-                        MotifStore.deleteMotif(this@ScannerService, entry.id)
-                        handler.post {
-                            val err = MotifStore.lastSyncError(this@ScannerService)
-                            android.widget.Toast.makeText(this@ScannerService, "Dihapus", android.widget.Toast.LENGTH_SHORT).show()
-                            closeDialog?.invoke {
-                                showMotifDatabaseDialog() // refresh daftar
-                                if (err != null) showThemedInfo(title = "⚠ Server", message = err, icon = IconView.Icon.BOLT)
-                            }
+            row.setOnClickListener {
+                it.haptic()
+                closeDialog?.invoke { showMotifCodeDialog(first.name) }
+            }
+            list.addView(row, LinearLayout.LayoutParams(-1, -2).also { if (i > 0) it.topMargin = dp(8) })
+        }
+
+        val photos = groups.sumOf { it.size }
+        themedDialogWindow(
+            title = "Database Motif",
+            icon = IconView.Icon.LAYERS,
+            message = "${groups.size} kode  •  $photos foto",
+            widthDp = 320,
+            body = { dismiss -> closeDialog = dismiss; cappedScroll(list, 0.55) },
+            actions = listOf(DialogAction("Tutup", style = 0))
+        )
+    }
+
+    /** Semua foto untuk satu kode: ketuk foto untuk memperbesar, tombol ✕ untuk menghapus. */
+    private fun showMotifCodeDialog(code: String) {
+        val entries = motifGroups().firstOrNull { it.first().name.trim().equals(code.trim(), ignoreCase = true) }
+        if (entries == null) { showMotifDatabaseDialog(); return }
+        val pal = currentPal()
+        var closeDialog: (((() -> Unit)?) -> Unit)? = null
+        val grid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val cell = dp(86)
+
+        entries.chunked(3).forEach { chunk ->
+            val line = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            chunk.forEach { entry ->
+                val box = FrameLayout(this)
+                box.addView(motifThumb(entry, cell), FrameLayout.LayoutParams(cell, cell))
+                val remove = FrameLayout(this).apply {
+                    background = Ui.rect(Color.argb(190, 0, 0, 0), dp(13).toFloat())
+                    addView(IconView(this@ScannerService, IconView.Icon.CLOSE, Color.WHITE, 2.4f),
+                        FrameLayout.LayoutParams(dp(10), dp(10), Gravity.CENTER))
+                    setOnClickListener {
+                        it.haptic()
+                        closeDialog?.invoke {
+                            confirmDeleteMotifs("Hapus foto ini dari ${entry.name}?", listOf(entry.id), entry.name)
                         }
                     }
                 }
+                box.addView(remove, FrameLayout.LayoutParams(dp(26), dp(26), Gravity.TOP or Gravity.END)
+                    .also { it.topMargin = dp(4); it.marginEnd = dp(4) })
+                line.addView(box, LinearLayout.LayoutParams(cell, cell).also { it.marginEnd = dp(8) })
             }
-            row.setOnClickListener {
-                it.haptic()
-                themedDialogWindow(
-                    title = entry.name,
-                    icon = IconView.Icon.LAYERS,
-                    message = "Ganti kode berlaku untuk semua foto dengan kode ini.",
-                    actions = listOf(
-                        DialogAction("Batal", style = 0),
-                        DialogAction("Hapus", style = 2, action = { confirmDelete() }),
-                        DialogAction("Ganti Kode", style = 1, action = {
-                            showThemedInput(
-                                title = "Ganti Kode Motif",
-                                hint = "Kode baru untuk ${entry.name}",
-                                icon = IconView.Icon.BOLT
-                            ) { typed ->
-                                val newName = typed.trim()
-                                if (newName.isNotEmpty()) scope.launch(Dispatchers.IO) {
-                                    MotifStore.renameMotif(this@ScannerService, entry.name, newName)
-                                    val err = MotifStore.lastSyncError(this@ScannerService)
-                                    handler.post {
-                                        closeDialog?.invoke {
-                                            showMotifDatabaseDialog()
-                                            if (err != null) showThemedInfo(title = "⚠ Server", message = err, icon = IconView.Icon.BOLT)
-                                        }
-                                    }
-                                }
-                            }
-                        })
-                    )
-                )
-            }
-
-            list.addView(row)
+            grid.addView(line, LinearLayout.LayoutParams(-2, -2).also { it.bottomMargin = dp(8) })
         }
-
-        // ScrollView dengan tinggi maksimum ~45% layar, biar gak kepanjangan kalau motif banyak
-        // tapi tetap pas (gak ada ruang kosong) kalau motifnya dikit.
-        val maxH = (resources.displayMetrics.heightPixels * 0.45).toInt()
-        val scroll = object : ScrollView(this) {
-            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-                val capped = android.view.View.MeasureSpec.makeMeasureSpec(maxH, android.view.View.MeasureSpec.AT_MOST)
-                super.onMeasure(widthMeasureSpec, capped)
-            }
-        }
-        scroll.isVerticalScrollBarEnabled = false
-        scroll.overScrollMode = View.OVER_SCROLL_NEVER
-        scroll.addView(list)
 
         themedDialogWindow(
-            title = "Database Motif (${all.size})",
+            title = entries.first().name,
             icon = IconView.Icon.LAYERS,
-            message = "Ketuk gambar untuk memperbesar, ketuk nama untuk ganti kode atau hapus.",
+            message = "${entries.size} foto  •  ketuk foto untuk memperbesar",
             widthDp = 320,
-            body = { dismiss -> closeDialog = dismiss; scroll },
-            actions = listOf(DialogAction("Tutup", style = 0))
+            body = { dismiss -> closeDialog = dismiss; cappedScroll(grid, 0.45) },
+            actions = listOf(
+                DialogAction("Kembali", style = 0, action = { showMotifDatabaseDialog() }),
+                DialogAction("Hapus Semua", style = 2, action = {
+                    confirmDeleteMotifs("Hapus kode $code beserta ${entries.size} fotonya?", entries.map { it.id }, code)
+                }),
+                DialogAction("Ganti Kode", style = 1, action = { promptRenameMotif(entries.first().name) })
+            )
         )
+    }
+
+    private fun motifGroups(): List<List<MotifEntry>> =
+        MotifStore.loadAll(this)
+            .groupBy { it.name.trim().lowercase() }
+            .toSortedMap()
+            .values.toList()
+
+    private fun motifThumb(entry: MotifEntry, size: Int): ImageView = ImageView(this).apply {
+        scaleType = ImageView.ScaleType.CENTER_CROP
+        background = Ui.rect(Ui.alpha(currentPal().text, 20), dp(10).toFloat())
+        clipToOutline = true
+        showBright(decodeSampledBitmap(entry.photoFile, size, size))
+        setOnClickListener { it.haptic(); zoomMotifPhoto(entry) }
+    }
+
+    private fun cappedScroll(content: View, fraction: Double): ScrollView {
+        val maxH = (resources.displayMetrics.heightPixels * fraction).toInt()
+        return object : ScrollView(this) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                super.onMeasure(widthMeasureSpec,
+                    android.view.View.MeasureSpec.makeMeasureSpec(maxH, android.view.View.MeasureSpec.AT_MOST))
+            }
+        }.apply { addView(content) }
+    }
+
+    private fun confirmDeleteMotifs(message: String, ids: List<String>, code: String) {
+        themedDialogWindow(
+            title = "Hapus Motif?",
+            icon = IconView.Icon.CLOSE,
+            message = message,
+            actions = listOf(
+                DialogAction("Batal", style = 0, action = { showMotifCodeDialog(code) }),
+                DialogAction("Hapus", style = 2, action = {
+                    scope.launch(Dispatchers.IO) {
+                        var error: String? = null
+                        ids.forEach {
+                            MotifStore.deleteMotif(this@ScannerService, it)
+                            error = MotifStore.lastSyncError(this@ScannerService) ?: error
+                        }
+                        handler.post {
+                            showMotifCodeDialog(code) // kembali ke daftar kalau fotonya sudah habis
+                            error?.let { showThemedInfo(title = "⚠ Server", message = it, icon = IconView.Icon.BOLT) }
+                        }
+                    }
+                })
+            )
+        )
+    }
+
+    private fun promptRenameMotif(oldName: String) {
+        showThemedInput(
+            title = "Ganti Kode Motif",
+            hint = "Kode baru untuk $oldName",
+            icon = IconView.Icon.BOLT
+        ) { typed ->
+            val newName = typed.trim()
+            if (newName.isNotEmpty()) scope.launch(Dispatchers.IO) {
+                MotifStore.renameMotif(this@ScannerService, oldName, newName)
+                val err = MotifStore.lastSyncError(this@ScannerService)
+                handler.post {
+                    showMotifCodeDialog(newName)
+                    if (err != null) showThemedInfo(title = "⚠ Server", message = err, icon = IconView.Icon.BOLT)
+                }
+            }
+        }
     }
 
     private fun showChatAI(

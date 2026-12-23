@@ -99,6 +99,7 @@ object MotifStore {
 
     private val lock = Any() // jaga baca-ubah-simpan database dari thread berbeda
 
+    private val syncLock = Any()
     private val http = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
@@ -170,7 +171,7 @@ object MotifStore {
         prefs(ctx).getStringSet(KEY_RENAME_PENDING, emptySet()).orEmpty()
 
     /** Ganti kode motif untuk semua foto yang memakai kode lama, di HP ini dan di server. */
-    fun renameMotif(ctx: Context, oldName: String, newName: String) {
+    fun renameMotif(ctx: Context, oldName: String, newName: String): Unit = synchronized(syncLock) {
         val changed = synchronized(lock) {
             val all = loadAll(ctx)
             val ids = all.filter { it.name.trim().equals(oldName.trim(), ignoreCase = true) }.map { it.id }.toSet()
@@ -284,7 +285,9 @@ object MotifStore {
      * motif baru yang berhasil ditarik, supaya bisa ditampilkan ke pengguna —
      * dan mencatat error lewat lastSyncError() kalau gagal (bukan diam-diam).
      */
-    fun syncFromServer(ctx: Context): Int {
+    fun syncFromServer(ctx: Context): Int = synchronized(syncLock) { doSync(ctx) }
+
+    private fun doSync(ctx: Context): Int {
         // Diambil sebelum minta daftar: motif yang baru diupload saat menunggu tidak ikut terhapus.
         val knownBefore = syncedIds(ctx)
         try {
@@ -366,7 +369,7 @@ object MotifStore {
         }
     }
 
-    private fun uploadToServer(entry: MotifEntry, photoFile: File) {
+    private fun uploadToServer(entry: MotifEntry, photoFile: File, uploadedOk: ((String) -> Unit)? = null) {
         val bytes = photoFile.readBytes()
         // 1) Upload foto ke Storage. "x-upsert: true" — kalau foto dengan nama ini
         // sudah ada di server (mis. hasil upload ulang motif yang dulu gagal), TIMPA
@@ -396,6 +399,7 @@ object MotifStore {
             .post(json.toString().toRequestBody("application/json".toMediaType()))
             .build()
         http.newCall(insertReq).execute().use { it.requireSuccessful("Simpan data motif") }
+        uploadedOk?.invoke(entry.id)
     }
 
     data class PushResult(val total: Int, val success: Int, val lastError: String?)
@@ -419,7 +423,9 @@ object MotifStore {
                     lastError = "${entry.name}: file foto tidak ada di HP (mungkin dari HP lain, belum ke-download)"
                     continue
                 }
-                uploadToServer(entry, file)
+                uploadToServer(entry, file) { id ->
+                    prefs(ctx).edit().putStringSet(KEY_RENAME_PENDING, renamePending(ctx) - id).apply()
+                }
                 markSynced(ctx, listOf(entry.id))
                 success++
             } catch (e: Exception) {
