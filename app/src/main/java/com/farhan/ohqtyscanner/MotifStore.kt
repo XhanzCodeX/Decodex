@@ -83,7 +83,18 @@ object MotifStore {
     // jangan pakai rata-rata broad kayak ini — butuh pendekatan yang cuma menghukum
     // kombinasi TERISOLASI (gak ada pasangan lain di sekitarnya yang ikut rendah), bukan
     // menghukum semua kandidat rata.
-    private const val ALGO_VERSION = 9
+    // v10: ditambah ROTASI (0/90/180/270 derajat) ke tiap kombinasi skala/geseran yang
+    // sudah ada — sebelumnya dHash cuma tahan beda JARAK (skala, v6) dan beda POSISI
+    // (geser, v7), tapi kalau foto kedua diambil dengan HP/objek berputar (mis. serat
+    // kayu jadi kebaca HORIZONTAL padahal di database VERTIKAL — sangat umum kalau motret
+    // sambil pegang benda di tangan), gradien dHash horizontal/vertikal sama sekali tidak
+    // align walau motifnya identik, dan combinedDistance jadi membandingkan 2 orientasi
+    // berbeda lalu menyimpulkan motifnya beda jauh (lihat kasus "4% MIRIP" padahal motifnya
+    // sama). Sekarang bitmap dirotasi ke 4 orientasi dulu (lihat rotateBitmap), tiap
+    // orientasi dicoba dengan semua skala/geseran yang sudah ada, dan combinedDistance
+    // tetap mengambil kombinasi PALING MIRIP dari semuanya (sekarang termasuk lintas
+    // rotasi) — jadi foto yang framing-nya miring/diputar dari foto database tetap ketemu.
+    private const val ALGO_VERSION = 10
     private const val KEY_ALGO_VERSION = "hash_algo_version"
     // dHash gabungan: gradien horizontal + vertikal dari grid 16x16 (240 bit + 240 bit).
     // Grid lebih rapat dari sebelumnya (12x12 → v8) supaya detail tekstur halus (mis.
@@ -109,6 +120,9 @@ object MotifStore {
     // menangkap kasus foto yang posisinya geser dikit, tanpa bikin hitungan jadi berat.
     private val SHIFT_FRACTIONS = floatArrayOf(-0.6f, -0.3f, 0.3f, 0.6f)
     private const val SHIFT_SCALE = 0.65f
+    // v10: 4 rotasi yang dicoba per foto (lihat rotateBitmap). 0° = orientasi asli foto,
+    // sisanya menangkap kasus HP/objek diputar relatif terhadap foto database.
+    private val ROTATIONS = intArrayOf(0, 90, 180, 270)
     // Semua (fraksi-skala, geser-x, geser-y) yang dicoba saat menghitung hash satu foto:
     // 6 skala tanpa geser + geser kiri/kanan + geser atas/bawah di skala tengah = 14 varian.
     private val SIGNATURE_VARIANTS: List<Triple<Float, Float, Float>> = buildList {
@@ -456,9 +470,36 @@ object MotifStore {
      * Ini yang dibandingkan combinedDistance() dengan cara coba semua kombinasi skala.
      */
     private fun multiScaleSignature(bitmap: Bitmap): Pair<String, String> {
-        val hashes = SIGNATURE_VARIANTS.map { (f, dx, dy) -> dHash(bitmap, f, dx, dy) }
-        val sigs = SIGNATURE_VARIANTS.map { (f, dx, dy) -> colorSignature(bitmap, f, dx, dy) }
+        // v10: rotasi dihitung SEKALI per orientasi (bukan per varian skala/geser) lalu
+        // dipakai ulang — merotasi bitmap penuh itu lumayan berat (copy semua piksel),
+        // jadi daripada 4 rotasi × 14 varian = 56x rotate, cukup 4x rotate lalu tiap
+        // rotasi dipakai buat 14 variannya masing-masing (tetap 56 hash/sig, tapi rotate
+        // cuma 4x).
+        val rotated = ROTATIONS.associateWith { deg -> rotateBitmap(bitmap, deg) }
+        val hashes = ROTATIONS.flatMap { deg ->
+            val src = rotated.getValue(deg)
+            SIGNATURE_VARIANTS.map { (f, dx, dy) -> dHash(src, f, dx, dy) }
+        }
+        val sigs = ROTATIONS.flatMap { deg ->
+            val src = rotated.getValue(deg)
+            SIGNATURE_VARIANTS.map { (f, dx, dy) -> colorSignature(src, f, dx, dy) }
+        }
         return hashes.joinToString(SCALE_SEP) to sigs.joinToString(SCALE_SEP)
+    }
+
+    /**
+     * Rotasi bitmap penuh sebanyak `degrees` (0/90/180/270) SEBELUM di-crop/dianalisis —
+     * lihat ROTATIONS & catatan v10 di ALGO_VERSION. 0° dikembalikan apa adanya (tanpa
+     * copy) supaya kasus paling umum (foto tidak miring) tidak kena overhead rotasi.
+     */
+    private fun rotateBitmap(bitmap: Bitmap, degrees: Int): Bitmap {
+        if (degrees == 0) return bitmap
+        return try {
+            val matrix = android.graphics.Matrix().apply { postRotate(degrees.toFloat()) }
+            Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+        } catch (_: Exception) {
+            bitmap
+        }
     }
 
     /**
