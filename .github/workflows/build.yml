@@ -2,7 +2,7 @@ name: Build APK
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, motif-embedding ]
   pull_request:
     branches: [ main ]
 
