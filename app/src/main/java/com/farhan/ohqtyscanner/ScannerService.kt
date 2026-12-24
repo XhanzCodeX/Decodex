@@ -264,6 +264,7 @@ class ScannerService : Service() {
             ?.filter { it.isNotEmpty() && it.split(Regex("\\s+")).size <= 3 }
             .orEmpty()
         if (all.isEmpty()) return false
+        if (UpdateGate.current(this) != null) return false
         fun has(vararg w: String) = all.any { t -> w.any { t.contains(it) } }
         val now = android.os.SystemClock.uptimeMillis()
         if (now - lastVoiceCmdAt < 1500) return false   // cegah perintah ganda dari partial + final
@@ -373,7 +374,7 @@ class ScannerService : Service() {
         if (intent?.action == ACTION_MEDIA_PICKED) {
             val uriStr = intent.getStringExtra("mediaUri")
             val purpose = intent.getStringExtra("purpose") ?: "motif"
-            if (uriStr != null) handleMediaPicked(Uri.parse(uriStr), purpose)
+            if (uriStr != null && !gateBlocked()) handleMediaPicked(Uri.parse(uriStr), purpose)
             return START_NOT_STICKY
         }
         if (!android.provider.Settings.canDrawOverlays(this)) {
@@ -1265,27 +1266,33 @@ class ScannerService : Service() {
 
     private var gateShowing = false
 
-    private fun showMenu() {
-        UpdateGate.refresh(this)
-        val block = UpdateGate.current(this)
-        if (block != null) {
-            if (!gateShowing) {
-                gateShowing = true
-                themedDialogWindow(
-                    title = block.title,
-                    icon = IconView.Icon.RESET,
-                    message = block.message,
-                    actions = listOf(
-                        DialogAction("Tutup", style = 0, action = { gateShowing = false }),
-                        DialogAction(if (block.canUpdate) "Update" else "Oke", style = 1, action = {
-                            gateShowing = false
-                            if (block.canUpdate) UpdateGate.openLink(this, block.link)
-                        })
-                    )
+    /** true kalau sedang maintenance / wajib update; pop-up ditampilkan sekali. */
+    private fun gateBlocked(): Boolean {
+        val block = UpdateGate.current(this) ?: return false
+        if (!gateShowing) {
+            gateShowing = true
+            themedDialogWindow(
+                title = block.title,
+                icon = IconView.Icon.RESET,
+                message = block.message,
+                actions = listOf(
+                    DialogAction("Tutup", style = 0, action = { gateShowing = false }),
+                    DialogAction(if (block.canUpdate) "Update" else "Oke", style = 1, action = {
+                        gateShowing = false
+                        if (block.canUpdate) UpdateGate.openLink(this, block.link)
+                    })
                 )
-            }
-            return
+            )
         }
+        return true
+    }
+
+    private fun showMenu() {
+        // Status terbaru datang belakangan: kalau ternyata terkunci, menu ditutup lagi.
+        UpdateGate.refresh(this) {
+            if (menuOpen && UpdateGate.current(this) != null) { hideMenu(); gateBlocked() }
+        }
+        if (gateBlocked()) return
         val p = panel ?: return
         menuOpen = true
         p.animate().cancel()
@@ -3286,6 +3293,7 @@ class ScannerService : Service() {
                 .setInterpolator(android.view.animation.AccelerateInterpolator(1.4f))
                 .withEndAction {
                     try { wm.removeView(card) } catch (_: Exception) {}
+                    openOverlays.remove(card)
                     then?.invoke()
                 }.start()
         }
@@ -3345,6 +3353,7 @@ class ScannerService : Service() {
         }
 
         try { wm.addView(card, params) } catch (_: Exception) { return }
+        openOverlays.add(card)
         card.alpha = 0f; card.scaleX = 0.9f; card.scaleY = 0.9f
         card.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(220)
             .setInterpolator(android.view.animation.OvershootInterpolator(1.3f)).start()
@@ -4091,9 +4100,15 @@ class ScannerService : Service() {
         )
     }
 
+    private val openOverlays = mutableSetOf<View>()
+    private var zoomRoot: View? = null
+
     /** Tampilkan foto selayar penuh di atas dialog; tombol TUTUP untuk kembali. */
     private fun showPhotoZoom(bmp: android.graphics.Bitmap, label: String) {
+        zoomRoot?.let { try { wm.removeView(it) } catch (_: Exception) {} }
         val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        zoomRoot = root
+        openOverlays.add(root)
         val zoom = ZoomView(this, bmp)
         root.addView(zoom, FrameLayout.LayoutParams(-1, -1))
         // Penajaman hanya untuk tampilan; foto di database tidak diubah.
@@ -5762,6 +5777,8 @@ Instruksi:
 
     override fun onDestroy() {
         handler.removeCallbacksAndMessages(null)
+        openOverlays.forEach { try { wm.removeView(it) } catch (_: Exception) {} }
+        openOverlays.clear()
         voiceEnabled = false
         unmuteVoiceBeep()
         try { scanningOverlay?.let { wm.removeView(it) } } catch (_: Exception) {}
