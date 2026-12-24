@@ -1269,7 +1269,7 @@ class ScannerService : Service() {
         return true
     }
 
-    private fun showMenu() {
+    private fun showMenu(quick: Boolean = false) {
         // Status terbaru datang belakangan: kalau ternyata terkunci, menu ditutup lagi.
         UpdateGate.refresh(this) {
             if (menuOpen && UpdateGate.current(this) != null) { hideMenu(); gateBlocked() }
@@ -1279,11 +1279,12 @@ class ScannerService : Service() {
         menuOpen = true
         p.animate().cancel()
         p.alpha = 0f
-        p.scaleX = 0.9f
-        p.scaleY = 0.9f
-        menuAnimItems.forEach { it.animate().cancel(); it.alpha = 0f }
+        p.scaleX = if (quick) 0.97f else 0.9f
+        p.scaleY = p.scaleX
+        menuAnimItems.forEach { it.animate().cancel(); it.alpha = if (quick) 1f else 0f; it.translationY = 0f }
         menuPager?.resetToFirstPage()
         p.visibility = View.VISIBLE
+        p.requestLayout() // supaya animasi tetap jalan kalau tombol kembali diketuk dua kali
         // Setelah ukuran diketahui: jaga di dalam layar, lalu mekar dari arah bubble.
         p.doOnNextLayout {
             menuPager?.resetToFirstPage()
@@ -1300,7 +1301,8 @@ class ScannerService : Service() {
             }
             if (!menuOpen) return@doOnNextLayout
             p.animate().alpha(1f).scaleX(1f).scaleY(1f)
-                .setDuration(260).setInterpolator(DecelerateInterpolator(2f)).start()
+                .setDuration(if (quick) 170L else 260L).setInterpolator(DecelerateInterpolator(2f)).start()
+            if (quick) return@doOnNextLayout
             // Item naik satu per satu.
             menuAnimItems.forEachIndexed { i, v ->
                 v.translationY = dp(10).toFloat()
@@ -1310,6 +1312,15 @@ class ScannerService : Service() {
             }
         }
         bubble?.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+    }
+
+    /** Tombol kembali: menu dan panel lama berganti halus (cross-fade). */
+    private fun backToMenu(old: View) {
+        showMenu(quick = true)
+        old.animate().cancel()
+        old.animate().alpha(0f).scaleX(0.97f).scaleY(0.97f).setDuration(150)
+            .setInterpolator(DecelerateInterpolator())
+            .withEndAction { try { wm.removeView(old) } catch (_: Exception) {} }.start()
     }
 
     private fun hideMenu() {
@@ -1578,9 +1589,7 @@ class ScannerService : Service() {
             }
         })
         backBtnCalc.setOnClickListener {
-            root.animate().alpha(0f).scaleX(0.82f).scaleY(0.82f).setDuration(180)
-                .setInterpolator(android.view.animation.AccelerateInterpolator(1.4f))
-                .withEndAction { try { wm.removeView(root) } catch (_: Exception) {}; showMenu() }.start()
+            backToMenu(root)
         }
         closeBtn.setOnClickListener {
             root.animate().alpha(0f).scaleX(0.82f).scaleY(0.82f).setDuration(180)
@@ -3521,7 +3530,10 @@ class ScannerService : Service() {
             true
         }
         motifPanelRoot = root
-        backBtnM.setOnClickListener { it.haptic(); dismissMotifPanel(content) { showMenu() } }
+        backBtnM.setOnClickListener {
+            it.haptic()
+            motifPanelRoot?.let { panelView -> motifPanelRoot = null; backToMenu(panelView) }
+        }
         closeBtnM.setOnClickListener { dismissMotifPanel(content) }
     }
 
@@ -3819,11 +3831,7 @@ class ScannerService : Service() {
                 }
                 // Di bawah 40% dianggap tidak ada di database.
                 if (MotifStore.similarityPercent(matches.first().second) < 40) {
-                    showThemedInfo(
-                        title = "Motif Tidak Ditemukan",
-                        message = "Belum ada motif seperti ini di database.",
-                        icon = IconView.Icon.BOLT
-                    )
+                    showMotifNotFound(bmp)
                     return@closeThen
                 }
                 showMotifMatchResultWithPhotos(bmp, matches)
@@ -3956,6 +3964,50 @@ class ScannerService : Service() {
 
     private val openOverlays = mutableSetOf<View>()
     private var zoomRoot: View? = null
+
+    private fun showMotifNotFound(bmp: android.graphics.Bitmap) {
+        val pal = currentPal()
+        val warn = Color.rgb(255, 184, 76)
+        val bold = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
+        themedDialogWindow(
+            title = "",
+            widthDp = 300,
+            body = { _ ->
+                LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    gravity = Gravity.CENTER_HORIZONTAL
+                    val photo = FrameLayout(this@ScannerService)
+                    photo.addView(ImageView(this@ScannerService).apply {
+                        scaleType = ImageView.ScaleType.CENTER_CROP
+                        background = Ui.rect(Ui.alpha(pal.text, 18), dp(18).toFloat())
+                        clipToOutline = true
+                        showBright(bmp)
+                        setOnClickListener { showPhotoZoom(bmp, "Hasil scan") }
+                    }, FrameLayout.LayoutParams(dp(104), dp(104), Gravity.CENTER))
+                    photo.addView(TextView(this@ScannerService).apply {
+                        text = "?"; textSize = 17f; gravity = Gravity.CENTER; typeface = bold
+                        setTextColor(Color.BLACK)
+                        background = Ui.rect(warn, dp(17).toFloat())
+                    }, FrameLayout.LayoutParams(dp(34), dp(34), Gravity.BOTTOM or Gravity.END))
+                    addView(photo, LinearLayout.LayoutParams(dp(120), dp(120)))
+                    addView(TextView(this@ScannerService).apply {
+                        text = "Motif Tidak Ditemukan"; textSize = 17f; gravity = Gravity.CENTER
+                        setTextColor(pal.text); typeface = bold
+                    }, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(14) })
+                    addView(TextView(this@ScannerService).apply {
+                        text = "Belum ada motif seperti ini di database. Coba foto ulang, atau daftarkan sebagai motif baru."
+                        textSize = 12f; gravity = Gravity.CENTER
+                        setTextColor(Ui.alpha(pal.text, 160))
+                    }, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(6) })
+                }
+            },
+            actions = listOf(
+                DialogAction("Tutup", style = 0),
+                DialogAction("Scan Ulang", style = 0, action = { promptMotifSourceFor("motif_match") }),
+                DialogAction("Daftarkan", style = 1, action = { promptMotifName(bmp) })
+            )
+        )
+    }
 
     /** Tampilkan foto selayar penuh di atas dialog; tombol TUTUP untuk kembali. */
     private fun showPhotoZoom(bmp: android.graphics.Bitmap, label: String) {
@@ -4718,7 +4770,8 @@ class ScannerService : Service() {
 
         backBtn.setOnClickListener {
             it.haptic()
-            dismissChat { showMenu() }
+            showMenu(quick = true)
+            dismissChat()
         }
 
         closeBtn.setOnClickListener {
@@ -4815,9 +4868,7 @@ class ScannerService : Service() {
             FrameLayout.LayoutParams(dp(14), dp(14), Gravity.CENTER))
         header.addView(backBtnQuiz, LinearLayout.LayoutParams(dp(34), dp(34)).also { it.marginEnd = dp(8) })
         backBtnQuiz.setOnClickListener {
-            root.animate().alpha(0f).scaleX(0.82f).scaleY(0.82f).setDuration(180)
-                .setInterpolator(android.view.animation.AccelerateInterpolator(1.4f))
-                .withEndAction { try { wm.removeView(root) } catch (_: Exception) {}; showMenu() }.start()
+            backToMenu(root)
         }
         header.addView(closeBtn, LinearLayout.LayoutParams(dp(34), dp(34)))
         content.addView(header)
@@ -5586,7 +5637,8 @@ Instruksi:
         // Tombol BACK → tutup riwayat, buka menu utama kembali
         backBtnHistory.setOnClickListener {
             it.haptic()
-            dismissHistory { showMenu() }
+            showMenu(quick = true)
+            dismissHistory()
         }
 
         // Tombol X → tutup saja (tanpa buka menu)
