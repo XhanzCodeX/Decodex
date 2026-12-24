@@ -3653,13 +3653,58 @@ class ScannerService : Service() {
 
     /** Tampilkan pilihan "Kamera" / "Galeri" untuk tujuan tertentu (cocokkan / tambah). */
     private fun promptMotifSourceFor(purpose: String) {
-        showThemedChoice(
-            title = if (purpose == "motif_add") "Foto Motif Baru" else "Foto yang Mau Dicocokkan",
+        val adding = purpose == "motif_add"
+        val pal = currentPal()
+        var closeDialog: (((() -> Unit)?) -> Unit)? = null
+
+        fun sourceCard(icon: IconView.Icon, label: String, sub: String, mode: String) = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(10), dp(18), dp(10), dp(16))
+            background = Ui.rect(Ui.alpha(pal.accent, 18), dp(16).toFloat(), Ui.alpha(pal.accent, 80), dp(1))
+            isClickable = true
+            val circle = FrameLayout(this@ScannerService).apply {
+                background = Ui.rect(Ui.alpha(pal.accent, 34), dp(26).toFloat())
+                addView(IconView(this@ScannerService, icon, pal.accent),
+                    FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER))
+            }
+            addView(circle, LinearLayout.LayoutParams(dp(52), dp(52)))
+            addView(TextView(this@ScannerService).apply {
+                text = label; textSize = 13.5f; gravity = Gravity.CENTER
+                setTextColor(pal.text)
+                typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
+            }, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(12) })
+            addView(TextView(this@ScannerService).apply {
+                text = sub; textSize = 10f; gravity = Gravity.CENTER
+                setTextColor(Ui.alpha(pal.text, 140))
+            }, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(3) })
+            pressable(0.95f)
+            setOnClickListener { it.haptic(); closeDialog?.invoke { launchMediaPick(mode, purpose) } }
+        }
+
+        themedDialogWindow(
+            title = if (adding) "Tambah Motif" else "Cocokkan Motif",
             icon = IconView.Icon.CAPTURE,
-            options = listOf(
-                "📷  Ambil Foto (Kamera)" to { launchMediaPick("camera", purpose) },
-                "🖼️  Pilih dari Galeri" to { launchMediaPick("gallery", purpose) }
-            )
+            message = if (adding) "Pilih sumber foto motif baru." else "Pilih sumber foto sampel yang mau dicari.",
+            widthDp = 320,
+            body = { dismiss ->
+                closeDialog = dismiss
+                LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    val cards = LinearLayout(this@ScannerService).apply { orientation = LinearLayout.HORIZONTAL }
+                    cards.addView(sourceCard(IconView.Icon.CAPTURE, "Kamera", "Foto sampel langsung", "camera"),
+                        LinearLayout.LayoutParams(0, -2, 1f))
+                    cards.addView(sourceCard(IconView.Icon.LAYERS, "Galeri", "Pilih foto tersimpan", "gallery"),
+                        LinearLayout.LayoutParams(0, -2, 1f).also { it.marginStart = dp(10) })
+                    addView(cards)
+                    addView(TextView(this@ScannerService).apply {
+                        text = "Tips: cahaya rata, fokus tajam, lalu potong tepat di area motif."
+                        textSize = 10.5f; gravity = Gravity.CENTER
+                        setTextColor(Ui.alpha(pal.text, 120))
+                    }, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(12) })
+                }
+            },
+            actions = listOf(DialogAction("Batal", style = 0))
         )
     }
 
@@ -3913,112 +3958,113 @@ class ScannerService : Service() {
     ) {
         val pal = currentPal()
         val best = matches.first()
-        val bestPct = MotifStore.similarityPercent(best.second)
-        val thumbPx = dp(118)
+        val thumbPx = dp(136)
+        val bold = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
+
+        fun caption(value: String) = TextView(this).apply {
+            text = value; textSize = 9.5f; letterSpacing = .18f; typeface = bold
+            setTextColor(Ui.alpha(pal.text, 130))
+        }
+
+        fun photo(bitmap: android.graphics.Bitmap?, label: String, highlight: Boolean, onZoom: () -> Unit) =
+            LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                val image = ImageView(this@ScannerService).apply {
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    background = Ui.rect(Ui.alpha(pal.text, 18), dp(14).toFloat())
+                    clipToOutline = true
+                    showBright(bitmap)
+                    setOnClickListener { it.haptic(); onZoom() }
+                }
+                val frame = FrameLayout(this@ScannerService).apply {
+                    setPadding(dp(2), dp(2), dp(2), dp(2))
+                    background = Ui.rect(
+                        Color.TRANSPARENT, dp(16).toFloat(),
+                        Ui.alpha(pal.accent, if (highlight) 220 else 60), dp(if (highlight) 2 else 1)
+                    )
+                    addView(image, FrameLayout.LayoutParams(-1, -1))
+                }
+                addView(frame, LinearLayout.LayoutParams(-1, thumbPx))
+                addView(caption(label).apply { gravity = Gravity.CENTER },
+                    LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(6) })
+            }
 
         val body: (((() -> Unit)?) -> Unit) -> View = { _ ->
             val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
-            // ── Dua foto berdampingan: hasil SCAN (kiri) vs DATABASE (kanan) ──
-            val photoRow = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
-            fun photoColumn(label: String, bitmap: android.graphics.Bitmap?, onZoom: () -> Unit): LinearLayout =
-                LinearLayout(this).apply {
-                    orientation = LinearLayout.VERTICAL
-                    gravity = Gravity.CENTER_HORIZONTAL
-                    layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
-                    val box = FrameLayout(this@ScannerService).apply {
-                        background = Ui.rect(Ui.alpha(pal.surfaceHi, 210), dp(12).toFloat(), Ui.alpha(pal.accent, 90), dp(1))
-                    }
-                    if (bitmap != null) {
-                        box.addView(ImageView(this@ScannerService).apply {
-                            scaleType = ImageView.ScaleType.CENTER_CROP
-                            showBright(bitmap)
-                        }, FrameLayout.LayoutParams(thumbPx, thumbPx))
-                    } else {
-                        box.addView(IconView(this@ScannerService, IconView.Icon.LAYERS, Ui.alpha(pal.accent, 150)),
-                            FrameLayout.LayoutParams(dp(28), dp(28), Gravity.CENTER))
-                    }
-                    box.setOnClickListener { it.haptic(); onZoom() }
-                    addView(box, LinearLayout.LayoutParams(thumbPx, thumbPx))
-                    addView(TextView(this@ScannerService).apply {
-                        text = label; textSize = 9.5f; gravity = Gravity.CENTER
-                        setTextColor(Ui.alpha(pal.text, 150)); letterSpacing = .10f
-                        maxLines = 1
-                        setPadding(0, dp(6), 0, 0)
-                    })
-                }
-            photoRow.addView(photoColumn("HASIL SCAN", queryBmp) { showPhotoZoom(queryBmp, "Hasil scan") })
-            photoRow.addView(TextView(this).apply {
-                text = "VS"; textSize = 11f
-                setTextColor(Ui.alpha(pal.accent, 170))
-                typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
-                layoutParams = LinearLayout.LayoutParams(-2, -2).also { it.leftMargin = dp(8); it.rightMargin = dp(8) }
-            })
-            val matchThumb = decodeSampledBitmap(best.first.photoFile, thumbPx, thumbPx)
-            photoRow.addView(photoColumn(best.first.name.uppercase(Locale.US), matchThumb) { zoomMotifPhoto(best.first) })
-            col.addView(photoRow)
+            // Kode motif hasil scan, paling menonjol.
+            col.addView(LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                setPadding(dp(12), dp(12), dp(12), dp(12))
+                background = Ui.rect(Ui.alpha(pal.accent, 26), dp(16).toFloat(), Ui.alpha(pal.accent, 110), dp(1))
+                addView(caption("INI MOTIF").apply { gravity = Gravity.CENTER })
+                addView(TextView(this@ScannerService).apply {
+                    text = best.first.name; textSize = 24f; typeface = bold; gravity = Gravity.CENTER
+                    setTextColor(pal.accent)
+                })
+            }, LinearLayout.LayoutParams(-1, -2))
 
-            // ── Persentase kemiripan ──────────────────────────────────────
-            col.addView(TextView(this).apply {
-                text = "Ini Motif ${best.first.name}"
-                textSize = 16f; gravity = Gravity.CENTER
-                setTextColor(pal.accent)
-                typeface = android.graphics.Typeface.create("monospace", android.graphics.Typeface.BOLD)
-                letterSpacing = .06f
-                layoutParams = LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(14) }
-            })
+            val photos = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            photos.addView(photo(queryBmp, "HASIL SCAN", false) { showPhotoZoom(queryBmp, "Hasil scan") },
+                LinearLayout.LayoutParams(0, -2, 1f))
+            photos.addView(photo(decodeSampledBitmap(best.first.photoFile, thumbPx, thumbPx), "DATABASE", true) {
+                zoomMotifPhoto(best.first)
+            }, LinearLayout.LayoutParams(0, -2, 1f).also { it.marginStart = dp(10) })
+            col.addView(photos, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(12) })
 
-            // ── Kandidat lain (kalau ada) ─────────────────────────────────
-            // Persen bisa meleset, jadi 4 kandidat berikutnya ditampilkan bergambar.
             val others = matches.drop(1)
             if (others.isNotEmpty()) {
-                col.addView(View(this).apply {
-                    layoutParams = LinearLayout.LayoutParams(-1, dp(1)).also { it.topMargin = dp(12); it.bottomMargin = dp(8) }
-                    background = Ui.rect(Ui.alpha(pal.text, 18), 0f)
-                })
-                col.addView(TextView(this).apply {
-                    text = "KEMUNGKINAN LAIN"; textSize = 9f
-                    setTextColor(Ui.alpha(pal.text, 140)); letterSpacing = .16f
-                    typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
-                    layoutParams = LinearLayout.LayoutParams(-1, -2).also { it.bottomMargin = dp(4) }
-                })
+                col.addView(caption("KEMUNGKINAN LAIN"),
+                    LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(16); it.bottomMargin = dp(8) })
                 others.forEach { (m, dist) ->
+                    val percent = MotifStore.similarityPercent(dist)
                     val row = LinearLayout(this).apply {
                         orientation = LinearLayout.HORIZONTAL
                         gravity = Gravity.CENTER_VERTICAL
-                        setPadding(0, dp(3), 0, dp(3))
+                        setPadding(dp(8), dp(8), dp(12), dp(8))
+                        background = Ui.rect(Ui.alpha(pal.text, 12), dp(12).toFloat())
+                        isClickable = true
+                        setOnClickListener { it.haptic(); zoomMotifPhoto(m) }
                     }
                     row.addView(ImageView(this).apply {
                         scaleType = ImageView.ScaleType.CENTER_CROP
-                        showBright(decodeSampledBitmap(m.photoFile, dp(48), dp(48)))
-                        setOnClickListener { it.haptic(); zoomMotifPhoto(m) }
-                    }, LinearLayout.LayoutParams(dp(48), dp(48)).also { it.marginEnd = dp(10) })
-                    col.addView(row)
-                    row.addView(TextView(this).apply {
-                        text = "${m.name}  (${MotifStore.similarityPercent(dist)}%)"
-                        textSize = 11.5f
-                        setTextColor(Ui.alpha(pal.text, 190))
-                        setPadding(0, dp(2), 0, dp(2))
+                        background = Ui.rect(Ui.alpha(pal.text, 18), dp(9).toFloat())
+                        clipToOutline = true
+                        showBright(decodeSampledBitmap(m.photoFile, dp(44), dp(44)))
+                    }, LinearLayout.LayoutParams(dp(44), dp(44)))
+                    val info = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                    val line = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                    line.addView(TextView(this).apply {
+                        text = m.name; textSize = 12.5f; typeface = bold; maxLines = 1
+                        setTextColor(pal.text)
+                    }, LinearLayout.LayoutParams(0, -2, 1f))
+                    line.addView(TextView(this).apply {
+                        text = "$percent%"; textSize = 12f; typeface = bold
+                        setTextColor(pal.accent)
                     })
+                    info.addView(line)
+                    // Batang kemiripan
+                    val bar = LinearLayout(this).apply {
+                        weightSum = 100f
+                        background = Ui.rect(Ui.alpha(pal.text, 24), dp(2).toFloat())
+                        addView(View(this@ScannerService).apply {
+                            background = Ui.rect(pal.accent, dp(2).toFloat())
+                        }, LinearLayout.LayoutParams(0, -1, percent.toFloat()))
+                    }
+                    info.addView(bar, LinearLayout.LayoutParams(-1, dp(4)).also { it.topMargin = dp(8) })
+                    row.addView(info, LinearLayout.LayoutParams(0, -2, 1f).also { it.marginStart = dp(12) })
+                    col.addView(row, LinearLayout.LayoutParams(-1, -2).also { it.bottomMargin = dp(6) })
                 }
             }
-            val maxH = (resources.displayMetrics.heightPixels * 0.62).toInt()
-            object : ScrollView(this) {
-                override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-                    super.onMeasure(widthMeasureSpec,
-                        android.view.View.MeasureSpec.makeMeasureSpec(maxH, android.view.View.MeasureSpec.AT_MOST))
-                }
-            }.apply { addView(col) }
+            cappedScroll(col, 0.66)
         }
 
         themedDialogWindow(
             title = "",
-            widthDp = 300,
+            widthDp = 320,
             body = body,
-            actions = listOf(DialogAction("OK", style = 1))
+            actions = listOf(DialogAction("Selesai", style = 1))
         )
     }
 

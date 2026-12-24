@@ -420,36 +420,125 @@ class MainActivity : Activity() {
 
     // ── Footer ────────────────────────────────────────────────────────
     private fun buildFooter(): View {
-        val col = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(14), dp(16), dp(14))
+            background = Ui.rect(Ui.alpha(p.accent, 18), dp(18).toFloat(), Ui.alpha(p.accent, 70), dp(1))
+            isClickable = true
+            setOnClickListener { showDeveloperDialog() }
         }
-        col.addView(View(this).apply {
-            background = Ui.grad(
-                intArrayOf(Color.TRANSPARENT, Ui.alpha(p.accent, 120), Color.TRANSPARENT),
-                GradientDrawable.Orientation.LEFT_RIGHT, 0f
-            )
-        }, LinearLayout.LayoutParams(dp(120), dp(1)).also { it.bottomMargin = dp(18) })
-        col.addView(TextView(this).apply {
-            text = "DEVELOPER"; textSize = 9f
-            setTextColor(Ui.alpha(p.text, 110)); letterSpacing = 0.26f
-            gravity = Gravity.CENTER
-        })
-        col.addView(TextView(this).apply {
-            text = "FARHAN KAUTSAR"; textSize = 15f
+        card.addView(TextView(this).apply {
+            text = "FK"; textSize = 14f; gravity = Gravity.CENTER
             setTextColor(p.accent)
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-            letterSpacing = 0.06f
-            gravity = Gravity.CENTER
-            setPadding(0, dp(6), 0, 0)
+            background = Ui.rect(Ui.alpha(p.accent, 36), dp(23).toFloat(), Ui.alpha(p.accent, 140), dp(1))
+        }, LinearLayout.LayoutParams(dp(46), dp(46)))
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        col.addView(TextView(this).apply {
+            text = "DEVELOPER"; textSize = 9f; letterSpacing = 0.24f
+            setTextColor(Ui.alpha(p.text, 120))
         })
         col.addView(TextView(this).apply {
-            text = "PRIVATE TOOL  ·  SCANER AI"; textSize = 9f
-            setTextColor(Ui.alpha(p.accent, 90)); letterSpacing = 0.18f
-            gravity = Gravity.CENTER
-            setPadding(0, dp(10), 0, 0)
+            text = "Farhan Kautsar"; textSize = 15f
+            setTextColor(p.text)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
         })
-        return col
+        col.addView(TextView(this).apply {
+            text = "Ketuk untuk info project & tim"; textSize = 10.5f
+            setTextColor(Ui.alpha(p.accent, 170))
+        })
+        card.addView(col, LinearLayout.LayoutParams(0, -2, 1f).also { it.marginStart = dp(12) })
+        card.addView(TextView(this).apply {
+            text = "›"; textSize = 24f
+            setTextColor(p.accent)
+        })
+        return card
+    }
+
+    private fun showDeveloperDialog() {
+        val dialog = android.app.Dialog(this)
+        dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
+        val bold = Typeface.create("sans-serif-medium", Typeface.BOLD)
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(22), dp(22), dp(22), dp(18))
+            background = Ui.rect(Ui.mix(p.bg, p.surfaceHi, 0.65f), dp(22).toFloat(), Ui.alpha(p.accent, 110), dp(1))
+        }
+        fun text(value: String, size: Float, color: Int, top: Int = 0, strong: Boolean = false, center: Boolean = false) =
+            TextView(this).apply {
+                text = value; textSize = size
+                setTextColor(color)
+                if (strong) typeface = bold
+                if (center) gravity = Gravity.CENTER
+                setPadding(0, dp(top), 0, 0)
+                root.addView(this, LinearLayout.LayoutParams(-1, -2))
+            }
+        fun divider() = root.addView(
+            View(this).apply { setBackgroundColor(Ui.alpha(p.accent, 60)) },
+            LinearLayout.LayoutParams(-1, dp(1)).also { it.topMargin = dp(16) }
+        )
+
+        text("Project ini dibuat oleh", 12f, Ui.alpha(p.text, 160), center = true)
+        text("Farhan Kautsar", 20f, p.accent, top = 2, strong = true, center = true)
+        divider()
+
+        text("TEAM NON HPL", 12f, p.accent, top = 14, strong = true)
+        listOf(
+            "Jayadi" to "Leader",
+            "Farhan" to "Operator CC",
+            "Tesar" to "Operator CC",
+            "Andi" to "Operator Isi Ulang",
+            "Raka" to "Operator Isi Ulang",
+            "Rudini" to "Operator Alat",
+            "Dimas" to "Operator Alat"
+        ).forEach { (name, role) ->
+            val row = LinearLayout(this).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(7), 0, 0)
+            }
+            row.addView(TextView(this).apply {
+                text = "•  $name"; textSize = 13.5f
+                setTextColor(p.text)
+            }, LinearLayout.LayoutParams(0, -2, 1f))
+            row.addView(TextView(this).apply {
+                text = role; textSize = 11f
+                setTextColor(Ui.alpha(p.text, 150))
+            })
+            root.addView(row)
+        }
+
+        divider()
+        text("Thanks To Team", 13f, p.accent, top = 14, strong = true, center = true)
+        divider()
+        text("›  Jika ada kendala, contact developer", 12f, Ui.alpha(p.text, 200), top = 14)
+        text("›  Thanks to Risca Nofembri, support me always", 12f, Ui.alpha(p.text, 200), top = 6)
+        divider()
+
+        text("CONTACT DEVELOPER", 12f, p.accent, top = 14, strong = true)
+        listOf(
+            Triple("Gmail", "farhankautsar89@gmail.com", "mailto:farhankautsar89@gmail.com"),
+            Triple("Instagram", "Farhan_kautsarr", "https://instagram.com/Farhan_kautsarr"),
+            Triple("GitHub", "Xhanzcodex", "https://github.com/Xhanzcodex")
+        ).forEach { (label, value, link) ->
+            text("$label  :  $value", 12.5f, p.text, top = 9).setOnClickListener {
+                try {
+                    startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(link)))
+                } catch (_: Exception) {
+                    android.widget.Toast.makeText(this, value, android.widget.Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+
+        text("TUTUP", 13f, p.accent, top = 18, strong = true, center = true).apply {
+            setPadding(0, dp(18), 0, dp(4))
+            setOnClickListener { dialog.dismiss() }
+        }
+
+        dialog.setContentView(android.widget.ScrollView(this).apply { addView(root) })
+        dialog.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+        dialog.show()
+        dialog.window?.setLayout((resources.displayMetrics.widthPixels * 0.9).toInt(), -2)
     }
 
     // ── Util ──────────────────────────────────────────────────────────
