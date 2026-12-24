@@ -106,7 +106,7 @@ class MediaPickActivity : Activity() {
         if (resultUri != null) {
             startService(Intent(this, ScannerService::class.java).apply {
                 action = ScannerService.ACTION_MEDIA_PICKED
-                data = resultUri // izin baca foto ikut diteruskan ke service
+                setData(resultUri) // izin baca foto ikut diteruskan ke service
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 putExtra("mediaUri", resultUri.toString())
                 putExtra("purpose", purpose)
