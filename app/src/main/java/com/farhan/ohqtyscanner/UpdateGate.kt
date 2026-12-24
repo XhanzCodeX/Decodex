@@ -22,6 +22,15 @@ object UpdateGate {
 
     data class Block(val title: String, val message: String, val canUpdate: Boolean, val link: String)
 
+    // Lewat API GitHub perubahan terbaca jauh lebih cepat daripada raw (cache ±5 menit),
+    // tapi dibatasi 60x per jam, jadi hanya dipakai saat tombol Cek Status ditekan.
+    private const val API_URL =
+        "https://api.github.com/repos/XhanzCodeX/OHQty-Scanner/contents/update.json?ref=main"
+
+    /** Alasan pengecekan terakhir gagal; null kalau berhasil. */
+    @Volatile var lastError: String? = null
+        private set
+
     private val http = OkHttpClient.Builder()
         .connectTimeout(8, TimeUnit.SECONDS).readTimeout(8, TimeUnit.SECONDS).build()
 
@@ -49,23 +58,37 @@ object UpdateGate {
     }
 
     /** Ambil status terbaru di latar; [done] dipanggil di thread utama. */
-    fun refresh(ctx: Context, done: () -> Unit = {}) {
+    fun refresh(ctx: Context, manual: Boolean = false, done: () -> Unit = {}) {
         val app = ctx.applicationContext
         Thread {
             try {
-                val request = Request.Builder().url("$STATUS_URL?t=${System.currentTimeMillis()}").build()
-                http.newCall(request).execute().use { response ->
-                    if (response.isSuccessful) {
-                        val json = JSONObject(response.body?.string().orEmpty())
+                fun download(url: String, accept: String): Pair<Int, String> {
+                    val request = Request.Builder().url(url).header("Accept", accept)
+                        .header("Cache-Control", "no-cache").build()
+                    return http.newCall(request).execute().use { it.code to it.body?.string().orEmpty() }
+                }
+                var result = if (manual) download(API_URL, "application/vnd.github.raw+json") else null
+                if (result == null || result.first != 200) {
+                    result = download("$STATUS_URL?t=${System.currentTimeMillis()}", "*/*")
+                }
+                val (code, text) = result
+                if (code != 200) lastError = "update.json tidak bisa dibaca (kode $code)"
+                else {
+                        val json = try { JSONObject(text) } catch (_: Exception) {
+                            throw IllegalStateException("Isi update.json salah format. Cek tanda kutip dan koma.")
+                        }
                         prefs(app).edit()
                             .putBoolean("maintenance", json.optBoolean("maintenance", false))
                             .putLong("latest", json.optLong("versi_terbaru", 0))
                             .putString("link", json.optString("link").ifBlank { DEFAULT_LINK })
                             .putString("pesan", json.optString("pesan").ifBlank { null })
                             .apply()
-                    }
+                        lastError = null
                 }
+            } catch (e: IllegalStateException) {
+                lastError = e.message
             } catch (_: Exception) {
+                lastError = "Tidak bisa menghubungi GitHub. Cek internet."
                 // Offline atau JSON salah ketik: pertahankan status terakhir.
             }
             Handler(Looper.getMainLooper()).post(done)

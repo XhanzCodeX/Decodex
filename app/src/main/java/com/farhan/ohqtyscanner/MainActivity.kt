@@ -664,10 +664,14 @@ class MainActivity : Activity() {
             else {
                 button.text = "Memeriksa…"
                 button.isEnabled = false
-                UpdateGate.refresh(this) {
+                UpdateGate.refresh(this, manual = true) {
                     button.text = "Cek Status"
                     button.isEnabled = true
                     renderGate()
+                    val block = UpdateGate.current(this)
+                    val answer = UpdateGate.lastError
+                        ?: if (block != null && !block.canUpdate) "Masih maintenance. Coba lagi sebentar." else null
+                    if (answer != null) android.widget.Toast.makeText(this, answer, android.widget.Toast.LENGTH_LONG).show()
                 }
             }
         }
