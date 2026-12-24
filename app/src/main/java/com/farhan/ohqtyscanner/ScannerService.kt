@@ -130,6 +130,7 @@ class ScannerService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        UpdateGate.refresh(this)
         menuTitle = prefs.getString("menu_title", "SCANER AI") ?: "SCANER AI"
         bubbleOpacity = prefs.getInt("bubble_opacity", 100).coerceIn(20, 100)
         menuStyle = prefs.getInt("menu_style", 0).coerceIn(0, 3)
@@ -1262,7 +1263,29 @@ class ScannerService : Service() {
         if (menuOpen) hideMenu() else showMenu()
     }
 
+    private var gateShowing = false
+
     private fun showMenu() {
+        UpdateGate.refresh(this)
+        val block = UpdateGate.current(this)
+        if (block != null) {
+            if (!gateShowing) {
+                gateShowing = true
+                themedDialogWindow(
+                    title = block.title,
+                    icon = IconView.Icon.RESET,
+                    message = block.message,
+                    actions = listOf(
+                        DialogAction("Tutup", style = 0, action = { gateShowing = false }),
+                        DialogAction(if (block.canUpdate) "Update" else "Oke", style = 1, action = {
+                            gateShowing = false
+                            if (block.canUpdate) UpdateGate.openLink(this, block.link)
+                        })
+                    )
+                )
+            }
+            return
+        }
         val p = panel ?: return
         menuOpen = true
         p.animate().cancel()

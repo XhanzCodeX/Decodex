@@ -11,7 +11,8 @@ android {
         applicationId = "com.farhan.ohqtyscanner"
         minSdk = 26
         targetSdk = 35
-        versionCode = 9
+        // Nomor build GitHub Actions, supaya tiap APK otomatis punya versi lebih tinggi.
+        versionCode = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 9
         versionName = "3.5"
     }
 

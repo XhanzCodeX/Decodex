@@ -152,6 +152,8 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        renderGate()
+        UpdateGate.refresh(this) { renderGate() }
         val saved = prefs.getInt("menu_style", 0).coerceIn(0, 3)
         if (saved != style) { recreate(); return }   // tema diganti dari Pengaturan
         loops.forEach { it.resume() }
@@ -462,28 +464,49 @@ class MainActivity : Activity() {
         val bold = Typeface.create("sans-serif-medium", Typeface.BOLD)
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(22), dp(22), dp(22), dp(18))
-            background = Ui.rect(Ui.mix(p.bg, p.surfaceHi, 0.65f), dp(22).toFloat(), Ui.alpha(p.accent, 110), dp(1))
+            setPadding(dp(16), dp(16), dp(16), dp(16))
         }
-        fun text(value: String, size: Float, color: Int, top: Int = 0, strong: Boolean = false, center: Boolean = false) =
-            TextView(this).apply {
-                text = value; textSize = size
-                setTextColor(color)
-                if (strong) typeface = bold
-                if (center) gravity = Gravity.CENTER
-                setPadding(0, dp(top), 0, 0)
-                root.addView(this, LinearLayout.LayoutParams(-1, -2))
+
+        fun label(value: String, size: Float, color: Int, strong: Boolean = false) = TextView(this).apply {
+            text = value; textSize = size
+            setTextColor(color)
+            if (strong) typeface = bold
+        }
+        fun add(view: View, top: Int) =
+            root.addView(view, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(top) })
+        fun card() = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(6), dp(14), dp(6))
+            background = Ui.rect(Ui.alpha(p.text, 10), dp(16).toFloat(), Ui.alpha(p.accent, 45), dp(1))
+        }
+        fun badge(value: String, size: Int, filled: Boolean) =
+            label(value, size / 3.1f, if (filled) p.onAccent else p.accent, true).apply {
+                gravity = Gravity.CENTER
+                background = Ui.rect(if (filled) p.accent else Ui.alpha(p.accent, 34), dp(size / 2).toFloat())
+                layoutParams = LinearLayout.LayoutParams(dp(size), dp(size))
             }
-        fun divider() = root.addView(
-            View(this).apply { setBackgroundColor(Ui.alpha(p.accent, 60)) },
-            LinearLayout.LayoutParams(-1, dp(1)).also { it.topMargin = dp(16) }
-        )
+        fun section(title: String) = add(label(title, 10f, Ui.alpha(p.text, 140), true).apply {
+            letterSpacing = 0.22f
+        }, 18)
 
-        text("Project ini dibuat oleh", 12f, Ui.alpha(p.text, 160), center = true)
-        text("Farhan Kautsar", 20f, p.accent, top = 2, strong = true, center = true)
-        divider()
+        // Kepala: identitas developer
+        val head = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(16), dp(20), dp(16), dp(18))
+            background = Ui.rect(Ui.alpha(p.accent, 26), dp(18).toFloat(), Ui.alpha(p.accent, 110), dp(1))
+        }
+        head.addView(badge("FK", 62, true))
+        head.addView(label("Farhan Kautsar", 20f, p.text, true).apply {
+            gravity = Gravity.CENTER; setPadding(0, dp(10), 0, 0)
+        })
+        head.addView(label("Project ini dibuat oleh Farhan Kautsar", 11.5f, Ui.alpha(p.text, 150)).apply {
+            gravity = Gravity.CENTER; setPadding(0, dp(4), 0, 0)
+        })
+        add(head, 0)
 
-        text("TEAM NON HPL", 12f, p.accent, top = 14, strong = true)
+        section("TEAM NON HPL")
+        val team = card()
         listOf(
             "Jayadi" to "Leader",
             "Farhan" to "Operator CC",
@@ -493,52 +516,113 @@ class MainActivity : Activity() {
             "Rudini" to "Operator Alat",
             "Dimas" to "Operator Alat"
         ).forEach { (name, role) ->
+            val leader = role == "Leader"
             val row = LinearLayout(this).apply {
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(0, dp(7), 0, 0)
+                setPadding(0, dp(7), 0, dp(7))
             }
-            row.addView(TextView(this).apply {
-                text = "•  $name"; textSize = 13.5f
-                setTextColor(p.text)
-            }, LinearLayout.LayoutParams(0, -2, 1f))
-            row.addView(TextView(this).apply {
-                text = role; textSize = 11f
-                setTextColor(Ui.alpha(p.text, 150))
+            row.addView(badge(name.take(1), 34, leader))
+            row.addView(label(name, 13.5f, p.text, true),
+                LinearLayout.LayoutParams(0, -2, 1f).also { it.marginStart = dp(12) })
+            row.addView(label(role, 10f, if (leader) p.onAccent else p.accent, true).apply {
+                setPadding(dp(10), dp(4), dp(10), dp(4))
+                background = Ui.rect(if (leader) p.accent else Ui.alpha(p.accent, 26), dp(10).toFloat())
             })
-            root.addView(row)
+            team.addView(row)
         }
+        add(team, 8)
 
-        divider()
-        text("Thanks To Team", 13f, p.accent, top = 14, strong = true, center = true)
-        divider()
-        text("›  Jika ada kendala, contact developer", 12f, Ui.alpha(p.text, 200), top = 14)
-        text("›  Thanks to Risca Nofembri, support me always", 12f, Ui.alpha(p.text, 200), top = 6)
-        divider()
+        section("THANKS TO TEAM")
+        val thanks = card()
+        thanks.setPadding(dp(14), dp(12), dp(14), dp(12))
+        thanks.addView(label("Jika ada kendala, contact developer.", 12.5f, Ui.alpha(p.text, 210)))
+        thanks.addView(label("Thanks to Risca Nofembri, support me always.", 12.5f, p.accent).apply {
+            setPadding(0, dp(8), 0, 0)
+        })
+        add(thanks, 8)
 
-        text("CONTACT DEVELOPER", 12f, p.accent, top = 14, strong = true)
+        section("CONTACT DEVELOPER")
+        val contacts = card()
         listOf(
             Triple("Gmail", "farhankautsar89@gmail.com", "mailto:farhankautsar89@gmail.com"),
             Triple("Instagram", "Farhan_kautsarr", "https://instagram.com/Farhan_kautsarr"),
             Triple("GitHub", "Xhanzcodex", "https://github.com/Xhanzcodex")
-        ).forEach { (label, value, link) ->
-            text("$label  :  $value", 12.5f, p.text, top = 9).setOnClickListener {
-                try {
-                    startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(link)))
-                } catch (_: Exception) {
-                    android.widget.Toast.makeText(this, value, android.widget.Toast.LENGTH_LONG).show()
-                }
+        ).forEach { (name, value, link) ->
+            val row = LinearLayout(this).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(9), 0, dp(9))
+                isClickable = true
+                setOnClickListener { UpdateGate.openLink(this@MainActivity, link) }
             }
+            row.addView(badge(name.take(1), 34, false))
+            val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            col.addView(label(name, 10f, Ui.alpha(p.text, 130)))
+            col.addView(label(value, 13f, p.text, true))
+            row.addView(col, LinearLayout.LayoutParams(0, -2, 1f).also { it.marginStart = dp(12) })
+            row.addView(label("›", 20f, p.accent))
+            contacts.addView(row)
         }
+        add(contacts, 8)
 
-        text("TUTUP", 13f, p.accent, top = 18, strong = true, center = true).apply {
-            setPadding(0, dp(18), 0, dp(4))
+        add(label("Tutup", 13.5f, p.onAccent, true).apply {
+            gravity = Gravity.CENTER
+            setPadding(0, dp(13), 0, dp(13))
+            background = Ui.rect(p.accent, dp(14).toFloat())
             setOnClickListener { dialog.dismiss() }
-        }
+        }, 18)
 
-        dialog.setContentView(android.widget.ScrollView(this).apply { addView(root) })
+        val scroll = android.widget.ScrollView(this).apply {
+            background = Ui.rect(p.bgDeep, dp(24).toFloat(), Ui.alpha(p.accent, 90), dp(1))
+            clipToOutline = true
+            isVerticalScrollBarEnabled = false
+            addView(root)
+        }
+        dialog.setContentView(scroll)
         dialog.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
         dialog.show()
-        dialog.window?.setLayout((resources.displayMetrics.widthPixels * 0.9).toInt(), -2)
+        dialog.window?.setLayout((resources.displayMetrics.widthPixels * 0.92).toInt(), -2)
+    }
+
+    // ── Kunci maintenance / update ────────────────────────────────────
+    private var gateDialog: android.app.Dialog? = null
+
+    private fun renderGate() {
+        if (isFinishing || isDestroyed) return
+        gateDialog?.dismiss()
+        gateDialog = null
+        val block = UpdateGate.current(this) ?: return
+        val dialog = android.app.Dialog(this)
+        dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
+        dialog.setCancelable(false)
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(22), dp(24), dp(22), dp(18))
+            background = Ui.rect(p.bgDeep, dp(22).toFloat(), Ui.alpha(p.accent, 120), dp(1))
+        }
+        fun line(value: String, size: Float, color: Int, top: Int) = TextView(this).apply {
+            text = value; textSize = size; gravity = Gravity.CENTER
+            setTextColor(color)
+            box.addView(this, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(top) })
+        }
+        line(block.title, 18f, p.accent, 0)
+        line(block.message, 13f, Ui.alpha(p.text, 200), 10)
+        line(if (block.canUpdate) "Update Sekarang" else "Cek Lagi", 14f, p.onAccent, 20).apply {
+            setPadding(0, dp(13), 0, dp(13))
+            background = Ui.rect(p.accent, dp(14).toFloat())
+            setOnClickListener {
+                if (block.canUpdate) UpdateGate.openLink(this@MainActivity, block.link)
+                else UpdateGate.refresh(this@MainActivity) { renderGate() }
+            }
+        }
+        line("Keluar", 12.5f, Ui.alpha(p.text, 160), 8).apply {
+            setPadding(0, dp(10), 0, dp(6))
+            setOnClickListener { finishAffinity() }
+        }
+        dialog.setContentView(box)
+        dialog.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+        dialog.show()
+        dialog.window?.setLayout((resources.displayMetrics.widthPixels * 0.86).toInt(), -2)
+        gateDialog = dialog
     }
 
     // ── Util ──────────────────────────────────────────────────────────
