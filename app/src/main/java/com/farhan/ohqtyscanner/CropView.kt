@@ -7,6 +7,9 @@ import android.view.View
 
 /** Foto + kotak pilihan: geser kotaknya, tarik salah satu sudut untuk mengubah ukuran. */
 class CropView(context: Context, private val bitmap: Bitmap, private val maxHeightPx: Int) : View(context) {
+    /** Jarak awal kotak dari tepi foto (bagian dari lebar/tinggi). */
+    var insetX = 0.2f
+    var insetY = 0.35f
     private val image = RectF()
     private val box = RectF()
     private val d = resources.displayMetrics.density
@@ -27,7 +30,7 @@ class CropView(context: Context, private val bitmap: Bitmap, private val maxHeig
         val ih = bitmap.height * scale
         image.set((w - iw) / 2, (h - ih) / 2, (w + iw) / 2, (h + ih) / 2)
         box.set(image)
-        box.inset(iw * 0.2f, ih * 0.35f)
+        box.inset(iw * insetX, ih * insetY)
     }
 
     override fun onDraw(canvas: Canvas) {

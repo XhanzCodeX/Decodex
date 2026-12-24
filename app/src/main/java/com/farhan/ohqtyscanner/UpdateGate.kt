@@ -60,6 +60,11 @@ object UpdateGate {
     /** Ambil status terbaru di latar; [done] dipanggil di thread utama. */
     fun refresh(ctx: Context, manual: Boolean = false, done: () -> Unit = {}) {
         val app = ctx.applicationContext
+        // Baru saja dapat data segar dari API: jangan ditimpa cache raw yang masih lama.
+        if (!manual && System.currentTimeMillis() - prefs(app).getLong("fresh_at", 0) in 0 until 6 * 60_000) {
+            Handler(Looper.getMainLooper()).post(done)
+            return
+        }
         Thread {
             try {
                 fun download(url: String, accept: String): Pair<Int, String> {
@@ -68,11 +73,16 @@ object UpdateGate {
                     return http.newCall(request).execute().use { it.code to it.body?.string().orEmpty() }
                 }
                 var result = if (manual) download(API_URL, "application/vnd.github.raw+json") else null
+                val fromApi = result?.first == 200
                 if (result == null || result.first != 200) {
                     result = download("$STATUS_URL?t=${System.currentTimeMillis()}", "*/*")
                 }
                 val (code, text) = result
-                if (code != 200) lastError = "update.json tidak bisa dibaca (kode $code)"
+                if (code == 404) {
+                    // File dihapus / repo tidak publik: jangan biarkan semua HP terkunci selamanya.
+                    prefs(app).edit().remove("maintenance").remove("latest").remove("pesan").apply()
+                    lastError = "update.json tidak ditemukan di GitHub."
+                } else if (code != 200) lastError = "update.json tidak bisa dibaca (kode $code)"
                 else {
                         val json = try { JSONObject(text) } catch (_: Exception) {
                             throw IllegalStateException("Isi update.json salah format. Cek tanda kutip dan koma.")
@@ -82,6 +92,7 @@ object UpdateGate {
                             .putLong("latest", json.optLong("versi_terbaru", 0))
                             .putString("link", json.optString("link").ifBlank { DEFAULT_LINK })
                             .putString("pesan", json.optString("pesan").ifBlank { null })
+                            .putLong("fresh_at", if (fromApi) System.currentTimeMillis() else 0)
                             .apply()
                         lastError = null
                 }

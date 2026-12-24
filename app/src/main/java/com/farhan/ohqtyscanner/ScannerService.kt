@@ -591,20 +591,25 @@ class ScannerService : Service() {
             handler.postDelayed({ onRegion(rect) }, 250)
         }, android.widget.FrameLayout.LayoutParams(-1, -1))
 
-        fun pill(label: String, action: () -> Unit) = TextView(this).apply {
-            text = label; textSize = 12f; setTextColor(Color.WHITE)
+        fun button(label: String, filled: Boolean, action: () -> Unit) = TextView(this).apply {
+            text = label; textSize = 13f; gravity = Gravity.CENTER
+            setTextColor(if (filled) Color.rgb(4, 24, 14) else Color.WHITE)
             typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
-            setPadding(dp(18), dp(11), dp(18), dp(11))
-            background = Ui.rect(Color.argb(210, 5, 12, 8), dp(20).toFloat(), neon, dp(1))
+            setPadding(0, dp(13), 0, dp(13))
+            background = Ui.rect(if (filled) neon else Color.argb(30, 255, 255, 255), dp(14).toFloat())
             setOnClickListener { action() }
         }
-        val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
-        bar.addView(pill("✕ BATAL") { endRegionSelect(); onCancel() })
-        bar.addView(pill("SCAN SEMUA") {
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            background = Ui.rect(Color.argb(240, 6, 18, 12), dp(20).toFloat(), Ui.alpha(neon, 90), dp(1))
+        }
+        bar.addView(button("Batal", false) { endRegionSelect(); onCancel() }, LinearLayout.LayoutParams(0, -2, 1f))
+        bar.addView(button("Scan Semua", true) {
             endRegionSelect(); handler.postDelayed({ onAll() }, 250)
-        }, LinearLayout.LayoutParams(-2, -2).also { it.marginStart = dp(12) })
-        root.addView(bar, android.widget.FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
-            .also { it.bottomMargin = dp(96) })
+        }, LinearLayout.LayoutParams(0, -2, 1.4f).also { it.marginStart = dp(10) })
+        root.addView(bar, android.widget.FrameLayout.LayoutParams(dp(290), -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
+            .also { it.bottomMargin = dp(84) })
 
         try { wm.addView(root, lp); regionOverlay = root } catch (_: Exception) { onCancel() }
     }
@@ -1279,8 +1284,9 @@ class ScannerService : Service() {
         menuOpen = true
         p.animate().cancel()
         p.alpha = 0f
-        p.scaleX = if (quick) 0.97f else 0.9f
+        p.scaleX = if (quick) 1f else 0.9f
         p.scaleY = p.scaleX
+        p.translationX = if (quick) -dp(28).toFloat() else 0f
         menuAnimItems.forEach { it.animate().cancel(); it.alpha = if (quick) 1f else 0f; it.translationY = 0f }
         menuPager?.resetToFirstPage()
         p.visibility = View.VISIBLE
@@ -1300,8 +1306,8 @@ class ScannerService : Service() {
                 p.pivotY = (dm.heightPixels / 2f + bp.y - pp.y).coerceIn(0f, p.height.toFloat())
             }
             if (!menuOpen) return@doOnNextLayout
-            p.animate().alpha(1f).scaleX(1f).scaleY(1f)
-                .setDuration(if (quick) 170L else 260L).setInterpolator(DecelerateInterpolator(2f)).start()
+            p.animate().alpha(1f).scaleX(1f).scaleY(1f).translationX(0f)
+                .setDuration(if (quick) 220L else 260L).setInterpolator(DecelerateInterpolator(2f)).withLayer().start()
             if (quick) return@doOnNextLayout
             // Item naik satu per satu.
             menuAnimItems.forEachIndexed { i, v ->
@@ -1318,8 +1324,8 @@ class ScannerService : Service() {
     private fun backToMenu(old: View) {
         showMenu(quick = true)
         old.animate().cancel()
-        old.animate().alpha(0f).scaleX(0.97f).scaleY(0.97f).setDuration(150)
-            .setInterpolator(DecelerateInterpolator())
+        old.animate().alpha(0f).translationX(dp(28).toFloat()).setDuration(180)
+            .setInterpolator(DecelerateInterpolator()).withLayer()
             .withEndAction { try { wm.removeView(old) } catch (_: Exception) {} }.start()
     }
 
@@ -1844,7 +1850,7 @@ class ScannerService : Service() {
         val providers = listOf(
             AiProvider("Groq",        "⚡", "https://api.groq.com/openai/v1/chat/completions",                        "openai/gpt-oss-20b",                  "bearer", "gsk_..."),
             AiProvider("OpenAI",      "🤖", "https://api.openai.com/v1/chat/completions",                             "gpt-4o-mini",                         "bearer", "sk-..."),
-            AiProvider("Gemini",      "✨", "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent", "gemini-2.0-flash", "gemini", "AIza..."),
+            AiProvider("Gemini",      "✨", "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent", "gemini-3.8-flash", "gemini", "AIza..."),
             AiProvider("Anthropic",   "🧠", "https://api.anthropic.com/v1/messages",                                  "claude-haiku-5-5",                    "anthropic", "sk-ant-..."),
             AiProvider("OpenRouter",  "🔀", "https://openrouter.ai/api/v1/chat/completions",                          "meta-llama/llama-3.1-8b-instruct:free","bearer", "sk-or-..."),
             AiProvider("DeepSeek",    "🌊", "https://api.deepseek.com/v1/chat/completions",                           "deepseek-chat",                       "bearer", "sk-..."),
@@ -1946,8 +1952,8 @@ class ScannerService : Service() {
             }
 
         val savedKey   = prefs.getString("groq_api_key", "") ?: ""
-        val savedUrl   = prefs.getString("api_url", providers[selectedProvider].url) ?: providers[selectedProvider].url
-        val savedModel = prefs.getString("api_model", providers[selectedProvider].model) ?: providers[selectedProvider].model
+        val savedUrl   = (prefs.getString("api_url", providers[selectedProvider].url) ?: providers[selectedProvider].url).replace("gemini-2.0-flash", "gemini-3.8-flash")
+        val savedModel = (prefs.getString("api_model", providers[selectedProvider].model) ?: providers[selectedProvider].model).replace("gemini-2.0-flash", "gemini-3.8-flash")
         val apiKeyInput  = makeEditText(savedKey, providers[selectedProvider].hint)
         val apiUrlInput  = makeEditText(savedUrl.ifBlank { providers[selectedProvider].url }, "API Endpoint URL")
         val apiModelInput= makeEditText(savedModel.ifBlank { providers[selectedProvider].model }, "Nama model", 22)
@@ -3766,10 +3772,9 @@ class ScannerService : Service() {
                             icon = IconView.Icon.BOLT
                         )
                     } else {
-                        showThemedInfo(
-                            title = "✅ Tersimpan & Tersinkron",
-                            message = entry.name,
-                            icon = IconView.Icon.CHECK
+                        motifPopup(
+                            bmp, "✓", currentPal().accent, "Motif Tersimpan", entry.name,
+                            "Sudah tersinkron ke server.", listOf(DialogAction("Selesai", style = 1))
                         )
                     }
                 }
@@ -4009,6 +4014,96 @@ class ScannerService : Service() {
         )
     }
 
+    /** Kartu pop-up bertema: foto + lencana, judul, keterangan. */
+    private fun motifPopup(photo: android.graphics.Bitmap?, badge: String, tone: Int, title: String,
+                           code: String, note: String, actions: List<DialogAction>) {
+        val pal = currentPal()
+        val bold = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
+        themedDialogWindow(title = "", widthDp = 290, actions = actions, body = { _ ->
+            LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                val column = this
+                fun line(value: String, size: Float, color: Int, top: Int) = TextView(this@ScannerService).apply {
+                    text = value; textSize = size; gravity = Gravity.CENTER
+                    setTextColor(color)
+                    column.addView(this, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(top) })
+                }
+                val frame = FrameLayout(this@ScannerService)
+                if (photo != null) frame.addView(ImageView(this@ScannerService).apply {
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    background = Ui.rect(Ui.alpha(pal.text, 18), dp(18).toFloat())
+                    clipToOutline = true
+                    showBright(photo)
+                }, FrameLayout.LayoutParams(dp(92), dp(92), Gravity.CENTER))
+                frame.addView(TextView(this@ScannerService).apply {
+                    text = badge; textSize = 16f; gravity = Gravity.CENTER; typeface = bold
+                    setTextColor(Color.BLACK)
+                    background = Ui.rect(tone, dp(17).toFloat())
+                }, FrameLayout.LayoutParams(dp(34), dp(34),
+                    if (photo != null) Gravity.BOTTOM or Gravity.END else Gravity.CENTER))
+                addView(frame, LinearLayout.LayoutParams(dp(108), dp(108)))
+                line(title, 17f, pal.text, 12).typeface = bold
+                line(code, 14f, tone, 6).typeface = bold
+                line(note, 11.5f, Ui.alpha(pal.text, 150), 6)
+            }
+        })
+    }
+
+    /** Pesan error AI yang bisa dipahami, bukan JSON mentah. */
+    private fun aiError(code: Int, body: String, key: String, url: String): String {
+        val google = key.startsWith("AIza") || key.startsWith("AQ.")
+        val detail = try { JSONObject(body).getJSONObject("error").getString("message") } catch (_: Exception) { body.take(160) }
+        val advice = when {
+            google && !url.contains("googleapis.com") ->
+                "Key ini sepertinya milik Google Gemini, tapi server yang dipilih bukan Google. Buka Pengaturan, pilih Gemini, tempel key, lalu SIMPAN."
+            code == 401 || code == 403 -> "API key ditolak. Periksa key dan provider di Pengaturan."
+            code == 404 -> "Model tidak tersedia. Pilih ulang provider di Pengaturan, lalu SIMPAN."
+            code == 429 -> "Kuota habis atau terlalu sering. Coba lagi beberapa saat."
+            code >= 500 -> "Server AI sedang bermasalah. Coba lagi nanti."
+            else -> detail
+        }
+        return "⚠ Gagal ($code)\n$advice"
+    }
+
+    /** SCAN SEMUA: potret layar, pengguna memotong bagian soal, baru teksnya dibaca. */
+    private fun captureAndCropSoal(panel: View, soalInput: EditText) {
+        scope.launch {
+            val shot = withContext(Dispatchers.IO) { grabFreshBitmap() ?: a11yScreenshot() }
+            if (shot == null) {
+                panel.visibility = View.VISIBLE
+                soalInput.setText("⚠ Screenshot gagal. Aktifkan Screen Capture lalu coba lagi.")
+                return@launch
+            }
+            val crop = CropView(this@ScannerService, shot, (resources.displayMetrics.heightPixels * 0.6).toInt())
+            crop.insetX = 0.06f
+            crop.insetY = 0.2f
+            themedDialogWindow(
+                title = "Potong Bagian Soal", icon = IconView.Icon.CAPTURE, widthDp = 330,
+                message = "Geser kotak atau tarik sudutnya.",
+                body = { _ -> crop },
+                actions = listOf(
+                    DialogAction("Batal", style = 0, action = { panel.visibility = View.VISIBLE }),
+                    DialogAction("Baca Soal", style = 1, action = {
+                        val part = crop.cropped()
+                        panel.visibility = View.VISIBLE
+                        soalInput.setText("⏳ Membaca soal…")
+                        scope.launch {
+                            val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+                            val text = try {
+                                recognizer.process(InputImage.fromBitmap(part, 0)).await().text.trim()
+                            } catch (_: Exception) { "" } finally { recognizer.close() }
+                            soalInput.setText(
+                                if (text.isEmpty()) "⚠ Tidak ada teks di bagian itu. Potong ulang lebih pas."
+                                else text.take(1500)
+                            )
+                        }
+                    })
+                )
+            )
+        }
+    }
+
     /** Tampilkan foto selayar penuh di atas dialog; tombol TUTUP untuk kembali. */
     private fun showPhotoZoom(bmp: android.graphics.Bitmap, label: String) {
         zoomRoot?.let { try { wm.removeView(it) } catch (_: Exception) {} }
@@ -4194,10 +4289,11 @@ class ScannerService : Service() {
     }
 
     private fun confirmDeleteMotifs(message: String, ids: List<String>, code: String) {
-        themedDialogWindow(
-            title = "Hapus Motif?",
-            icon = IconView.Icon.CLOSE,
-            message = message,
+        val photo = MotifStore.loadAll(this).firstOrNull { it.id in ids }
+            ?.let { decodeSampledBitmap(it.photoFile, dp(92), dp(92)) }
+        motifPopup(
+            photo, "✕", Color.rgb(255, 110, 110), "Hapus Motif?", code,
+            "${ids.size} foto akan dihapus permanen, termasuk di server.",
             actions = listOf(
                 DialogAction("Batal", style = 0, action = { showMotifCodeDialog(code) }),
                 DialogAction("Hapus", style = 2, action = {
@@ -4247,8 +4343,8 @@ class ScannerService : Service() {
 
         val history = mutableListOf<JSONObject>()
         val API_KEY   = prefs.getString("groq_api_key", "")?.ifBlank { "" } ?: ""
-        val API_URL   = prefs.getString("api_url", "https://api.groq.com/openai/v1/chat/completions") ?: "https://api.groq.com/openai/v1/chat/completions"
-        val API_MODEL = prefs.getString("api_model", "openai/gpt-oss-20b") ?: "openai/gpt-oss-20b"
+        val API_URL   = (prefs.getString("api_url", "https://api.groq.com/openai/v1/chat/completions") ?: "https://api.groq.com/openai/v1/chat/completions").replace("gemini-2.0-flash", "gemini-3.8-flash")
+        val API_MODEL = (prefs.getString("api_model", "openai/gpt-oss-20b") ?: "openai/gpt-oss-20b").replace("gemini-2.0-flash", "gemini-3.8-flash")
         val AUTH_TYPE = prefs.getString("ai_auth_type", "bearer") ?: "bearer"
         var pendingImageBase64: String? = prefillImage
         var pendingImageMime: String = prefillImageMime
@@ -4574,7 +4670,7 @@ class ScannerService : Service() {
                                 history.add(org.json.JSONObject().put("role", "user").put("content", displayText))
                                 history.add(org.json.JSONObject().put("role", "assistant").put("content", reply))
                                 addBubble(reply, isUser = false)
-                            } else { addBubble("⚠ Gemini Error ${resp.code}: $respBody", isUser = false) }
+                            } else { addBubble(aiError(resp.code, respBody, API_KEY, API_URL), isUser = false) }
                         }
 
                         "anthropic" -> {
@@ -4612,7 +4708,7 @@ class ScannerService : Service() {
                                 history.add(org.json.JSONObject().put("role", "user").put("content", displayText))
                                 history.add(org.json.JSONObject().put("role", "assistant").put("content", reply))
                                 addBubble(reply, isUser = false)
-                            } else { addBubble("⚠ Anthropic Error ${resp.code}: $respBody", isUser = false) }
+                            } else { addBubble(aiError(resp.code, respBody, API_KEY, API_URL), isUser = false) }
                         }
 
                         else -> {
@@ -4650,7 +4746,7 @@ class ScannerService : Service() {
                                 history.add(org.json.JSONObject().put("role", "user").put("content", displayText))
                                 history.add(org.json.JSONObject().put("role", "assistant").put("content", reply))
                                 addBubble(reply, isUser = false)
-                            } else { addBubble("⚠ Error ${resp.code}: $respBody", isUser = false) }
+                            } else { addBubble(aiError(resp.code, respBody, API_KEY, API_URL), isUser = false) }
                         }
                     }
                 } catch (e: Exception) {
@@ -4770,8 +4866,7 @@ class ScannerService : Service() {
 
         backBtn.setOnClickListener {
             it.haptic()
-            showMenu(quick = true)
-            dismissChat()
+            backToMenu(root)
         }
 
         closeBtn.setOnClickListener {
@@ -4810,8 +4905,8 @@ class ScannerService : Service() {
         val dm = resources.displayMetrics
 
         val API_KEY   = prefs.getString("groq_api_key", "")?.ifBlank { "" } ?: ""
-        val API_URL   = prefs.getString("api_url", "https://api.groq.com/openai/v1/chat/completions") ?: "https://api.groq.com/openai/v1/chat/completions"
-        val API_MODEL = prefs.getString("api_model", "openai/gpt-oss-20b") ?: "openai/gpt-oss-20b"
+        val API_URL   = (prefs.getString("api_url", "https://api.groq.com/openai/v1/chat/completions") ?: "https://api.groq.com/openai/v1/chat/completions").replace("gemini-2.0-flash", "gemini-3.8-flash")
+        val API_MODEL = (prefs.getString("api_model", "openai/gpt-oss-20b") ?: "openai/gpt-oss-20b").replace("gemini-2.0-flash", "gemini-3.8-flash")
         val AUTH_TYPE = prefs.getString("ai_auth_type", "bearer") ?: "bearer"
 
         val rootW = minOf(dp(360), dm.widthPixels - dp(16))
@@ -5067,7 +5162,7 @@ Instruksi:
                                 JSONObject(rb).getJSONArray("candidates").getJSONObject(0)
                                     .getJSONObject("content").getJSONArray("parts")
                                     .getJSONObject(0).getString("text")
-                            else "⚠ Gemini Error ${resp.code}: $rb"
+                            else aiError(resp.code, rb, API_KEY, API_URL)
                         }
                         "anthropic" -> {
                             val messagesArr = JSONArray()
@@ -5088,7 +5183,7 @@ Instruksi:
                             val rb = resp.body?.string() ?: ""
                             if (resp.isSuccessful)
                                 JSONObject(rb).getJSONArray("content").getJSONObject(0).getString("text")
-                            else "⚠ Anthropic Error ${resp.code}: $rb"
+                            else aiError(resp.code, rb, API_KEY, API_URL)
                         }
                         else -> {
                             val messagesArr = JSONArray()
@@ -5111,7 +5206,7 @@ Instruksi:
                             if (resp.isSuccessful)
                                 JSONObject(rb).getJSONArray("choices").getJSONObject(0)
                                     .getJSONObject("message").getString("content")
-                            else "⚠ Error ${resp.code}: $rb"
+                            else aiError(resp.code, rb, API_KEY, API_URL)
                         }
                     }
 
@@ -5196,7 +5291,7 @@ Instruksi:
             root.visibility = android.view.View.GONE
             startRegionSelect(
                 onRegion = { rect -> doScan(rect) },
-                onAll = { doScan(null) },
+                onAll = { captureAndCropSoal(root, soalInput) },
                 onCancel = { root.visibility = android.view.View.VISIBLE }
             )
         }
@@ -5637,8 +5732,7 @@ Instruksi:
         // Tombol BACK → tutup riwayat, buka menu utama kembali
         backBtnHistory.setOnClickListener {
             it.haptic()
-            showMenu(quick = true)
-            dismissHistory()
+            backToMenu(root)
         }
 
         // Tombol X → tutup saja (tanpa buka menu)

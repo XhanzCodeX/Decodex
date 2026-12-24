@@ -308,8 +308,8 @@ class MainActivity : Activity() {
         statusDot = PulseDot(this, p.accent)
         top.addView(statusDot, LinearLayout.LayoutParams(dp(16), dp(16)).also { it.marginEnd = dp(10) })
         statusChip = TextView(this).apply {
-            textSize = 11.5f
-            letterSpacing = 0.14f
+            textSize = 15f
+            letterSpacing = 0.06f
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
         }
@@ -317,14 +317,19 @@ class MainActivity : Activity() {
         progressLabel = TextView(this).apply {
             textSize = 10f
             letterSpacing = 0.1f
-            setTextColor(Ui.alpha(p.text, 130))
-            typeface = Typeface.MONOSPACE
+            setTextColor(p.accent)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            background = Ui.rect(Ui.alpha(p.accent, 28), dp(10).toFloat())
         }
         top.addView(progressLabel)
         card.addView(top)
 
+        card.addView(View(this).apply { setBackgroundColor(Ui.alpha(p.text, 22)) },
+            LinearLayout.LayoutParams(-1, dp(1)).also { it.topMargin = dp(14) })
+
         info = TypewriterTextView(this).apply {
-            textSize = 13.5f
+            textSize = 12.5f
             setTextColor(Ui.alpha(p.text, 215))
             setLineSpacing(0f, 1.3f)
             minLines = 2
@@ -341,6 +346,14 @@ class MainActivity : Activity() {
             })
         }
         card.addView(bar, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(16) })
+        val names = LinearLayout(this)
+        listOf("Overlay", "Aksesibilitas", "Capture").forEach { name ->
+            names.addView(TextView(this).apply {
+                text = name; textSize = 9.5f; gravity = Gravity.CENTER
+                setTextColor(Ui.alpha(p.text, 120))
+            }, LinearLayout.LayoutParams(0, -2, 1f))
+        }
+        card.addView(names, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(6) })
         return card
     }
 
@@ -574,6 +587,20 @@ class MainActivity : Activity() {
     private var gateDialog: android.app.Dialog? = null
     private var gateBlock: UpdateGate.Block? = null
 
+    /** Selama layar kunci tampil, status dicek sendiri tiap menit supaya terbuka tanpa diketuk. */
+    private val gatePoll = object : Runnable {
+        override fun run() {
+            if (gateDialog?.isShowing != true) return
+            UpdateGate.refresh(this@MainActivity) {
+                renderGate()
+                if (gateDialog?.isShowing == true) {
+                    handler.removeCallbacks(this)
+                    handler.postDelayed(this, 60_000)
+                }
+            }
+        }
+    }
+
     private fun renderGate() {
         if (isFinishing || isDestroyed) return
         val block = UpdateGate.current(this)
@@ -685,6 +712,8 @@ class MainActivity : Activity() {
         dialog.show()
         dialog.window?.setLayout(-1, -1)
         gateDialog = dialog
+        handler.removeCallbacks(gatePoll)
+        handler.postDelayed(gatePoll, 60_000)
     }
 
     // ── Util ──────────────────────────────────────────────────────────
