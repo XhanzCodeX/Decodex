@@ -328,6 +328,7 @@ class MainActivity : Activity() {
             setTextColor(Ui.alpha(p.text, 215))
             setLineSpacing(0f, 1.3f)
             minLines = 2
+            isAllCaps = true // satu ukuran huruf, rapi
         }
         card.addView(info, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(14) })
 
@@ -424,40 +425,28 @@ class MainActivity : Activity() {
 
     // ── Footer ────────────────────────────────────────────────────────
     private fun buildFooter(): View {
-        val card = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(14), dp(14), dp(16), dp(14))
-            background = Ui.rect(Ui.alpha(p.accent, 18), dp(18).toFloat(), Ui.alpha(p.accent, 70), dp(1))
+        val bold = Typeface.create("sans-serif-medium", Typeface.BOLD)
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(0, dp(6), 0, dp(8))
             isClickable = true
             setOnClickListener { showDeveloperDialog() }
+            addView(View(this@MainActivity).apply { setBackgroundColor(Ui.alpha(p.accent, 110)) },
+                LinearLayout.LayoutParams(dp(40), dp(2)))
+            addView(TextView(this@MainActivity).apply {
+                text = "DEVELOPED BY"; textSize = 9.5f; letterSpacing = 0.32f; gravity = Gravity.CENTER
+                setTextColor(Ui.alpha(p.text, 110))
+            }, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(14) })
+            addView(TextView(this@MainActivity).apply {
+                text = "Farhan Kautsar"; textSize = 19f; letterSpacing = 0.04f; gravity = Gravity.CENTER
+                setTextColor(p.text); typeface = bold
+            }, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(4) })
+            addView(TextView(this@MainActivity).apply {
+                text = "Info project & tim  ›"; textSize = 11.5f; gravity = Gravity.CENTER
+                setTextColor(p.accent)
+            }, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(6) })
         }
-        card.addView(TextView(this).apply {
-            text = "FK"; textSize = 14f; gravity = Gravity.CENTER
-            setTextColor(p.accent)
-            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-            background = Ui.rect(Ui.alpha(p.accent, 36), dp(23).toFloat(), Ui.alpha(p.accent, 140), dp(1))
-        }, LinearLayout.LayoutParams(dp(46), dp(46)))
-        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        col.addView(TextView(this).apply {
-            text = "DEVELOPER"; textSize = 9f; letterSpacing = 0.24f
-            setTextColor(Ui.alpha(p.text, 120))
-        })
-        col.addView(TextView(this).apply {
-            text = "Farhan Kautsar"; textSize = 15f
-            setTextColor(p.text)
-            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-        })
-        col.addView(TextView(this).apply {
-            text = "Ketuk untuk info project & tim"; textSize = 10.5f
-            setTextColor(Ui.alpha(p.accent, 170))
-        })
-        card.addView(col, LinearLayout.LayoutParams(0, -2, 1f).also { it.marginStart = dp(12) })
-        card.addView(TextView(this).apply {
-            text = "›"; textSize = 24f
-            setTextColor(p.accent)
-        })
-        return card
     }
 
     private fun showDeveloperDialog() {
@@ -485,14 +474,10 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(18), dp(16), dp(10), dp(16))
         }
-        head.addView(label("FK", 14f, p.accent, true).apply {
-            gravity = Gravity.CENTER
-            background = Ui.rect(Ui.alpha(p.accent, 28), dp(12).toFloat(), Ui.alpha(p.accent, 110), dp(1))
-        }, LinearLayout.LayoutParams(dp(44), dp(44)))
         val who = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        who.addView(label("Farhan Kautsar", 16f, p.text, true))
-        who.addView(label("Developer  •  Scaner AI", 11f, muted))
-        head.addView(who, LinearLayout.LayoutParams(0, -2, 1f).also { it.marginStart = dp(12) })
+        who.addView(label("Farhan Kautsar", 18f, p.text, true))
+        who.addView(label("Developer  •  Scaner AI", 11f, p.accent))
+        head.addView(who, LinearLayout.LayoutParams(0, -2, 1f))
         head.addView(label("✕", 16f, muted).apply {
             gravity = Gravity.CENTER
             setOnClickListener { dialog.dismiss() }
@@ -537,13 +522,29 @@ class MainActivity : Activity() {
         tableRow(team, "Operator Alat", "Rudini, Dimas")
 
         val contacts = section("CONTACT DEVELOPER")
-        listOf(
-            Triple("Gmail", "farhankautsar89@gmail.com", "mailto:farhankautsar89@gmail.com"),
-            Triple("Instagram", "FarhanKautsarr", "https://instagram.com/FarhanKautsarr"),
-            Triple("GitHub", "Xhanzcodex", "https://github.com/Xhanzcodex")
-        ).forEach { (name, value, link) ->
-            tableRow(contacts, name, value) { UpdateGate.openLink(this, link) }
+        // Kalau file logo resmi ditaruh di res/drawable-nodpi, itu yang dipakai.
+        fun contactRow(file: String, glyph: String, name: String, value: String, link: String) {
+            if (contacts.childCount > 0) rule(contacts)
+            val row = LinearLayout(this).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(10), 0, dp(10))
+                setOnClickListener { UpdateGate.openLink(this@MainActivity, link) }
+            }
+            val id = resources.getIdentifier(file, "drawable", packageName)
+            val icon: View =
+                if (id != 0) android.widget.ImageView(this).apply { setImageResource(id) }
+                else label(glyph, 15f, p.accent, true).apply { gravity = Gravity.CENTER }
+            row.addView(icon, LinearLayout.LayoutParams(dp(26), dp(26)))
+            val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            texts.addView(label(name, 10f, muted))
+            texts.addView(label(value, 12.5f, p.text, true).apply { maxLines = 1 })
+            row.addView(texts, LinearLayout.LayoutParams(0, -2, 1f).also { it.marginStart = dp(12) })
+            row.addView(label("↗", 13f, p.accent))
+            contacts.addView(row)
         }
+        contactRow("logo_gmail", "✉", "Gmail", "farhankautsar89@gmail.com", "mailto:farhankautsar89@gmail.com")
+        contactRow("logo_instagram", "@", "Instagram", "FarhanKautsarr", "https://instagram.com/FarhanKautsarr")
+        contactRow("logo_github", "</>", "GitHub", "Xhanzcodex", "https://github.com/Xhanzcodex")
         body.addView(label("Jika ada kendala, contact developer.", 11f, muted).apply { gravity = Gravity.CENTER },
             LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(10) })
 

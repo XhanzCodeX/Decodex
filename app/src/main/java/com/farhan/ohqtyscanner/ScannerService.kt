@@ -900,14 +900,8 @@ class ScannerService : Service() {
         row3.layoutParams = (row3.layoutParams as LinearLayout.LayoutParams).also { it.topMargin = dp(8) }
         val page2 = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(baseW, LinearLayout.LayoutParams.WRAP_CONTENT)
-            addView(TextView(this@ScannerService).apply {
-                text = "LAINNYA"; textSize = 10.5f
-                setTextColor(Ui.alpha(pal.text, 125))
-                typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
-                letterSpacing = .14f
-                setPadding(dp(2), 0, 0, dp(4))
-            })
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(baseW, LinearLayout.LayoutParams.MATCH_PARENT)
             addView(row3)
             // "Scan Motif" ditaruh tepat di bawah Pengaturan — database online (Supabase) + cache lokal.
             addView(
@@ -2369,9 +2363,7 @@ class ScannerService : Service() {
             setPadding(dp(20), dp(20), dp(20), dp(18))
             background = Ui.rect(menuBackground(), dp(18).toFloat(), Ui.alpha(accent, 110), dp(1))
         }
-        root.addView(android.widget.ProgressBar(this).apply {
-            indeterminateTintList = android.content.res.ColorStateList.valueOf(accent)
-        }, LinearLayout.LayoutParams(dp(42), dp(42)))
+        root.addView(PageScanView(this, accent), LinearLayout.LayoutParams(dp(72), dp(70)))
         root.addView(TextView(this).apply {
             text = "Memindai Halaman"; textSize = 15f; gravity = Gravity.CENTER
             setTextColor(pal.text); typeface = bold
