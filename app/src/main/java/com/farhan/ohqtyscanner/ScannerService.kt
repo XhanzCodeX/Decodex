@@ -993,12 +993,10 @@ class ScannerService : Service() {
         statusRow.addView(PulseDot(this, accent),
             LinearLayout.LayoutParams(dp(14), dp(14)).also { it.marginEnd = dp(10) })
         status = TextView(this).apply {
-            text = "SIAP • PILIH MODE SCAN"
-            textSize = 10.5f
-            setTextColor(Ui.alpha(pal.text, 215))
-            typeface = android.graphics.Typeface.MONOSPACE
-            maxLines = 2
-            ellipsize = android.text.TextUtils.TruncateAt.END
+            text = statusText("SIAP • Pilih mode scan")
+            textSize = 11f
+            setTextColor(Ui.alpha(pal.text, 185))
+            setLineSpacing(dp(2).toFloat(), 1f)
         }
         statusRow.addView(status, LinearLayout.LayoutParams(0, -2, 1f))
         statusRow.setOnClickListener { if (!captureActive) requestCaptureAgain() }
@@ -2359,137 +2357,29 @@ class ScannerService : Service() {
     private val scanHistory = mutableListOf<ScanHistoryEntry>()
 
     private fun showScanningOverlay() {
+        val pal = currentPal()
         val accent = currentAccent()
-        val bgColor = menuBackground()
         val type = if (Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
                    else WindowManager.LayoutParams.TYPE_PHONE
+        val bold = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            setPadding(dp(24), dp(20), dp(24), dp(20))
-            background = GradientDrawable().apply {
-                setColor(bgColor)
-                cornerRadius = dp(18).toFloat()
-                setStroke(dp(2), accent)
-            }
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(20), dp(20), dp(20), dp(18))
+            background = Ui.rect(menuBackground(), dp(18).toFloat(), Ui.alpha(accent, 110), dp(1))
         }
-
-        // Icon animasi berputar
-        val spinIcon = TextView(this).apply {
-            text = "◈"
-            textSize = 36f
-            gravity = Gravity.CENTER
-            setTextColor(accent)
-            setShadowLayer(dp(14).toFloat(), 0f, 0f, accent)
-            layoutParams = LinearLayout.LayoutParams(-2, -2).also {
-                it.gravity = Gravity.CENTER_HORIZONTAL
-                it.bottomMargin = dp(12)
-            }
-        }
-        root.addView(spinIcon)
-
-        // Animasi putar icon
-        val spinAnim = ValueAnimator.ofFloat(0f, 360f).apply {
-            duration = 1200L
-            repeatCount = ValueAnimator.INFINITE
-            interpolator = android.view.animation.LinearInterpolator()
-            addUpdateListener { spinIcon.rotation = it.animatedValue as Float }
-            start()
-        }
-
-        // Teks "SEDANG SCAN"
+        root.addView(android.widget.ProgressBar(this).apply {
+            indeterminateTintList = android.content.res.ColorStateList.valueOf(accent)
+        }, LinearLayout.LayoutParams(dp(42), dp(42)))
         root.addView(TextView(this).apply {
-            text = "SEDANG SCAN"
-            textSize = 16f
-            gravity = Gravity.CENTER
-            setTextColor(accent)
-            typeface = android.graphics.Typeface.create("monospace", android.graphics.Typeface.BOLD)
-            setShadowLayer(dp(6).toFloat(), 0f, 0f, accent)
-            letterSpacing = .10f
-            layoutParams = LinearLayout.LayoutParams(-1, -2).also { it.bottomMargin = dp(4) }
-        })
-
-        // Subtitle animasi dot
-        val dotLabel = TextView(this).apply {
-            text = "Memproses halaman..."
-            textSize = 10f
-            gravity = Gravity.CENTER
-            setTextColor(Color.argb(150, Color.red(accent), Color.green(accent), Color.blue(accent)))
-            typeface = android.graphics.Typeface.create("monospace", android.graphics.Typeface.NORMAL)
-            letterSpacing = .08f
-            layoutParams = LinearLayout.LayoutParams(-1, -2).also { it.bottomMargin = dp(14) }
-        }
-        root.addView(dotLabel)
-
-        // Animasi teks dot berkedip
-        var dotCount = 0
-        val dotAnim = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = 600L
-            repeatCount = ValueAnimator.INFINITE
-            addUpdateListener {
-                if (it.animatedFraction >= 0.99f) {
-                    dotCount = (dotCount + 1) % 4
-                    dotLabel.text = "Memproses halaman" + ".".repeat(dotCount)
-                }
-            }
-            start()
-        }
-
-        // Progress bar tipis bergerak
-        // Catatan performa: lebar bar digerakkan via scaleX (transform GPU, murah),
-        // BUKAN lewat ubah LayoutParams+requestLayout tiap frame (penyebab lag/nge-lag
-        // yang sebelumnya terjadi di sini — requestLayout dipanggil puluhan kali/detik).
-        val progressBar = android.view.View(this).apply {
-            background = GradientDrawable().apply {
-                setColor(accent)
-                cornerRadius = dp(4).toFloat()
-            }
-            layoutParams = FrameLayout.LayoutParams(-1, dp(4))
-            pivotX = 0f
-            scaleX = 0.08f
-        }
-        val progressWrap = android.widget.FrameLayout(this).apply {
-            background = GradientDrawable().apply {
-                setColor(Color.argb(30, Color.red(accent), Color.green(accent), Color.blue(accent)))
-                cornerRadius = dp(4).toFloat()
-            }
-            layoutParams = LinearLayout.LayoutParams(-1, dp(4))
-            addView(progressBar)
-        }
-        // Laser beam view
-        val laserBeam = android.view.View(this).apply {
-            background = GradientDrawable(
-                GradientDrawable.Orientation.LEFT_RIGHT,
-                intArrayOf(Color.TRANSPARENT,
-                    Color.argb(220, Color.red(accent), Color.green(accent), Color.blue(accent)),
-                    Color.TRANSPARENT)
-            )
-            layoutParams = LinearLayout.LayoutParams(-1, dp(2)).also { it.bottomMargin = dp(6); it.topMargin = dp(8) }
-        }
-        root.addView(laserBeam)
-        val laserAnim = ValueAnimator.ofFloat(-1f, 1f).apply {
-            duration = 800L
-            repeatCount = ValueAnimator.INFINITE
-            repeatMode = ValueAnimator.REVERSE
-            interpolator = android.view.animation.AccelerateDecelerateInterpolator()
-            addUpdateListener { laserBeam.translationX = (it.animatedValue as Float) * dp(80) }
-            start()
-        }
-        root.addView(progressWrap)
-
-        // Animasi progress bar maju mundur
-        val progAnim = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = 1400L
-            repeatCount = ValueAnimator.INFINITE
-            repeatMode = ValueAnimator.REVERSE
-            interpolator = android.view.animation.AccelerateDecelerateInterpolator()
-            addUpdateListener { va ->
-                val frac = va.animatedValue as Float
-                progressBar.scaleX = frac.coerceAtLeast(0.08f)
-            }
-            start()
-        }
+            text = "Memindai Halaman"; textSize = 15f; gravity = Gravity.CENTER
+            setTextColor(pal.text); typeface = bold
+        }, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(14) })
+        root.addView(TextView(this).apply {
+            text = "Jangan geser layar dulu"; textSize = 11f; gravity = Gravity.CENTER
+            setTextColor(Ui.alpha(pal.text, 140))
+        }, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(4) })
 
         val params = WindowManager.LayoutParams(
             dp(220), WindowManager.LayoutParams.WRAP_CONTENT, type,
@@ -2500,27 +2390,12 @@ class ScannerService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply { gravity = Gravity.CENTER }
 
-
         try { wm.addView(root, params) } catch (_: Exception) { return }
-
         scanningOverlay = root
-
-        // Efek pop up bounce masuk
         root.alpha = 0f
-        root.scaleX = 0.72f
-        root.scaleY = 0.72f
-        root.animate()
-            .alpha(1f).scaleX(1.06f).scaleY(1.06f)
-            .setDuration(180)
-            .setInterpolator(android.view.animation.DecelerateInterpolator(1.4f))
-            .withEndAction {
-                root.animate().scaleX(0.97f).scaleY(0.97f).setDuration(80)
-                    .withEndAction { root.animate().scaleX(1f).scaleY(1f).setDuration(60).start() }
-                    .start()
-            }.start()
-
-        // Simpan referensi SEMUA animator agar bisa dihentikan saat overlay ditutup
-        root.tag = arrayOf(spinAnim, dotAnim, progAnim, laserAnim)
+        root.scaleX = 0.92f
+        root.scaleY = 0.92f
+        root.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(180).start()
     }
 
     private fun hideScanningOverlay() {
@@ -2540,77 +2415,79 @@ class ScannerService : Service() {
 
     private var notDetectedOverlay: View? = null
 
-    /**
-     * Popup "TIDAK TERDETEKSI" — muncul kalau OHQty tidak kebaca sama sekali setelah
-     * SEDANG SCAN selesai. Beda dari update() biasa (yang cuma ubah teks status kecil,
-     * gampang terlewat) — ini pop-up yang jelas kelihatan, auto-tutup sendiri, dan bisa
-     * di-tap untuk tutup lebih cepat. Getar gagal + bunyi dimainkan bareng munculnya.
-     */
+    /** Pop-up saat OHQty tidak terbaca: jelas, bisa ditutup, dan hilang sendiri. */
     private fun showNotDetectedPopup(reason: String) {
         handler.post {
             try { notDetectedOverlay?.let { wm.removeView(it) } } catch (_: Exception) {}
             notDetectedOverlay = null
 
-            val accent = Color.rgb(255, 92, 92) // merah peringatan, beda dari accent tema biasa
-            val bgColor = menuBackground()
+            val pal = currentPal()
+            val warn = Color.rgb(255, 110, 110)
+            val bold = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
             val type = if (Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
                        else WindowManager.LayoutParams.TYPE_PHONE
 
             val root = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
+                setPadding(dp(20), dp(20), dp(20), dp(18))
+                background = Ui.rect(menuBackground(), dp(20).toFloat(), Ui.alpha(warn, 110), dp(1))
+                isClickable = true
+            }
+            fun label(value: String, size: Float, color: Int, strong: Boolean = false) = TextView(this).apply {
+                text = value; textSize = size
+                setTextColor(color)
+                if (strong) typeface = bold
+            }
+
+            val head = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+            head.addView(label("!", 20f, warn, true).apply {
                 gravity = Gravity.CENTER
-                setPadding(dp(26), dp(22), dp(26), dp(22))
-                background = GradientDrawable().apply {
-                    setColor(bgColor)
-                    cornerRadius = dp(18).toFloat()
-                    setStroke(dp(2), accent)
+                background = Ui.rect(Ui.alpha(warn, 30), dp(21).toFloat(), Ui.alpha(warn, 130), dp(1))
+            }, LinearLayout.LayoutParams(dp(42), dp(42)))
+            val titles = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            titles.addView(label("Data Tidak Terbaca", 15.5f, pal.text, true))
+            titles.addView(label("OHQty belum terdeteksi", 11f, Ui.alpha(pal.text, 140)))
+            head.addView(titles, LinearLayout.LayoutParams(0, -2, 1f).also { it.marginStart = dp(12) })
+            root.addView(head)
+
+            // Baris berawalan "•" jadi daftar periksa; "Pastikan:" jadi judulnya.
+            val lines = reason.lines().map { it.trim() }.filter { it.isNotEmpty() }
+            val checks = lines.filter { it.startsWith("•") }.map { it.removePrefix("•").trim() }
+            val intro = lines.filter { !it.startsWith("•") && it != "Pastikan:" }.joinToString("\n")
+            if (intro.isNotEmpty()) {
+                root.addView(label(intro, 12f, Ui.alpha(pal.text, 200)),
+                    LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(14) })
+            }
+            if (checks.isNotEmpty()) {
+                val box = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(12), dp(6), dp(12), dp(6))
+                    background = Ui.rect(Ui.alpha(pal.text, 10), dp(12).toFloat())
                 }
-                isClickable = true; isFocusable = true
-            }
-
-            val warnIcon = TextView(this).apply {
-                text = "⚠"; textSize = 34f; gravity = Gravity.CENTER
-                setTextColor(accent)
-                setShadowLayer(dp(14).toFloat(), 0f, 0f, accent)
-                layoutParams = LinearLayout.LayoutParams(-2, -2).also {
-                    it.gravity = Gravity.CENTER_HORIZONTAL; it.bottomMargin = dp(10)
+                checks.forEachIndexed { i, value ->
+                    val row = LinearLayout(this).apply { setPadding(0, dp(6), 0, dp(6)) }
+                    row.addView(label("${i + 1}", 11.5f, pal.accent, true),
+                        LinearLayout.LayoutParams(dp(18), -2))
+                    row.addView(label(value, 11.5f, Ui.alpha(pal.text, 210)),
+                        LinearLayout.LayoutParams(0, -2, 1f))
+                    box.addView(row)
                 }
+                root.addView(box, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(12) })
             }
-            root.addView(warnIcon)
 
-            root.addView(TextView(this).apply {
-                text = "TIDAK TERDETEKSI"; textSize = 15f; gravity = Gravity.CENTER
-                setTextColor(accent)
-                typeface = android.graphics.Typeface.create("monospace", android.graphics.Typeface.BOLD)
-                setShadowLayer(dp(6).toFloat(), 0f, 0f, accent)
-                letterSpacing = .08f
-                layoutParams = LinearLayout.LayoutParams(-1, -2).also { it.bottomMargin = dp(6) }
-            })
-
-            root.addView(TextView(this).apply {
-                text = reason
-                textSize = 11f; gravity = Gravity.CENTER
-                setTextColor(Ui.alpha(currentPal().text, 200))
-                setLineSpacing(dp(2).toFloat(), 1.3f)
-                layoutParams = LinearLayout.LayoutParams(-1, -2).also { it.bottomMargin = dp(14) }
-            })
-
-            val okBtn = TextView(this).apply {
-                text = "OKE, MENGERTI"; textSize = 11.5f; gravity = Gravity.CENTER
-                letterSpacing = .08f
-                typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
-                setPadding(dp(18), dp(10), dp(18), dp(10))
-                setTextColor(Color.WHITE)
-                background = Ui.ripple(Ui.alpha(Color.WHITE, 50),
-                    Ui.grad(intArrayOf(accent, Color.rgb(200, 50, 60)), GradientDrawable.Orientation.LEFT_RIGHT, dp(12).toFloat()),
-                    dp(12).toFloat())
-                isClickable = true; isFocusable = true; pressable(0.93f)
+            val okBtn = label("Mengerti", 13f, pal.onAccent, true).apply {
+                gravity = Gravity.CENTER
+                setPadding(0, dp(12), 0, dp(12))
+                background = Ui.rect(pal.accent, dp(12).toFloat())
+                pressable(0.95f)
             }
-            root.addView(okBtn)
+            root.addView(okBtn, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(14) })
 
             val params = WindowManager.LayoutParams(
-                dp(260), WindowManager.LayoutParams.WRAP_CONTENT, type,
-                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                minOf(dp(290), (resources.displayMetrics.widthPixels * 0.9).toInt()),
+                WindowManager.LayoutParams.WRAP_CONTENT, type,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
                     WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED or
                     WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                 PixelFormat.TRANSLUCENT
@@ -2619,23 +2496,18 @@ class ScannerService : Service() {
             fun dismiss() {
                 if (notDetectedOverlay !== root) return
                 notDetectedOverlay = null
-                root.animate().alpha(0f).scaleX(0.82f).scaleY(0.82f).setDuration(160)
-                    .setInterpolator(android.view.animation.AccelerateInterpolator(1.4f))
+                root.animate().alpha(0f).setDuration(160)
                     .withEndAction { try { wm.removeView(root) } catch (_: Exception) {} }.start()
             }
             okBtn.setOnClickListener { it.haptic(); dismiss() }
-            root.setOnClickListener { dismiss() }
 
             try { wm.addView(root, params) } catch (_: Exception) { return@post }
             notDetectedOverlay = root
             hapticFail()
 
-            root.alpha = 0f; root.scaleX = 0.80f; root.scaleY = 0.80f
-            root.animate().alpha(1f).scaleX(1f).scaleY(1f)
-                .setDuration(220).setInterpolator(android.view.animation.OvershootInterpolator(1.4f)).start()
-
-            // Auto-tutup sendiri setelah beberapa detik kalau tidak di-tap
-            handler.postDelayed({ dismiss() }, 4500)
+            root.alpha = 0f; root.scaleX = 0.92f; root.scaleY = 0.92f
+            root.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(200).start()
+            handler.postDelayed({ dismiss() }, 8000)
         }
     }
 
@@ -5735,10 +5607,23 @@ Instruksi:
             .setDuration(280).setInterpolator(android.view.animation.OvershootInterpolator(1.5f)).start()
     }
 
+    /** "JUDUL • keterangan" jadi judul tebal berwarna dan keterangan di baris bawahnya. */
+    private fun statusText(message: String): CharSequence {
+        val title = message.substringBefore(" • ")
+        val detail = message.substringAfter(" • ", "")
+        val color = if (title.contains("GAGAL")) Color.rgb(255, 110, 110) else currentAccent()
+        val out = android.text.SpannableStringBuilder(title)
+        val flags = android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+        out.setSpan(android.text.style.ForegroundColorSpan(color), 0, out.length, flags)
+        out.setSpan(android.text.style.StyleSpan(android.graphics.Typeface.BOLD), 0, out.length, flags)
+        if (detail.isNotEmpty()) out.append("\n").append(detail)
+        return out
+    }
+
     private fun update(message: String) {
         handler.post {
             status?.let {
-                it.text = message
+                it.text = statusText(message)
                 it.animate().cancel()
                 it.alpha = 0.35f
                 it.animate().alpha(1f).setDuration(240).start()
