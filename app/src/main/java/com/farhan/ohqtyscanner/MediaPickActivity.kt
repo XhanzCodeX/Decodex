@@ -27,14 +27,23 @@ class MediaPickActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (savedInstanceState != null) { finish(); return }
         purpose = intent.getStringExtra("purpose") ?: "motif"
         mode = intent.getStringExtra("mode") ?: "gallery"
+        if (savedInstanceState != null) {
+            // Dibuat ulang saat kamera/galeri masih terbuka: tunggu hasilnya, jangan buka lagi.
+            cameraUri = savedInstanceState.getString("cameraUri")?.let { Uri.parse(it) }
+            return
+        }
         when (mode) {
             "camera" -> ensureCameraPermissionThenLaunch()
             "gallery" -> launchGallery()
             else -> finish()
         }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        cameraUri?.let { outState.putString("cameraUri", it.toString()) }
     }
 
     private fun ensureCameraPermissionThenLaunch() {
@@ -95,8 +104,10 @@ class MediaPickActivity : Activity() {
             else -> null
         }
         if (resultUri != null) {
-            startForegroundService(Intent(this, ScannerService::class.java).apply {
+            startService(Intent(this, ScannerService::class.java).apply {
                 action = ScannerService.ACTION_MEDIA_PICKED
+                data = resultUri // izin baca foto ikut diteruskan ke service
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 putExtra("mediaUri", resultUri.toString())
                 putExtra("purpose", purpose)
             })

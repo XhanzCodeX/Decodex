@@ -1264,25 +1264,15 @@ class ScannerService : Service() {
         if (menuOpen) hideMenu() else showMenu()
     }
 
-    private var gateShowing = false
-
-    /** true kalau sedang maintenance / wajib update; pop-up ditampilkan sekali. */
+    /** true kalau sedang maintenance / wajib update; layar penuhnya dibuka di MainActivity. */
     private fun gateBlocked(): Boolean {
-        val block = UpdateGate.current(this) ?: return false
-        if (!gateShowing) {
-            gateShowing = true
-            themedDialogWindow(
-                title = block.title,
-                icon = IconView.Icon.RESET,
-                message = block.message,
-                actions = listOf(
-                    DialogAction("Tutup", style = 0, action = { gateShowing = false }),
-                    DialogAction(if (block.canUpdate) "Update" else "Oke", style = 1, action = {
-                        gateShowing = false
-                        if (block.canUpdate) UpdateGate.openLink(this, block.link)
-                    })
-                )
-            )
+        UpdateGate.current(this) ?: return false
+        try {
+            startActivity(Intent(this, MainActivity::class.java).addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+            ))
+        } catch (_: Exception) {
+            android.widget.Toast.makeText(this, "Aplikasi sedang maintenance", android.widget.Toast.LENGTH_LONG).show()
         }
         return true
     }

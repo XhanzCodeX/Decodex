@@ -581,37 +581,104 @@ class MainActivity : Activity() {
         gateDialog = null
         gateBlock = block
         if (block == null) return
-        val dialog = android.app.Dialog(this)
-        dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
+
+        val done = block.canUpdate
+        val bold = Typeface.create("sans-serif-medium", Typeface.BOLD)
+        val dialog = android.app.Dialog(this, android.R.style.Theme_Translucent_NoTitleBar)
         dialog.setCancelable(false)
-        val box = LinearLayout(this).apply {
+        val page = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(22), dp(24), dp(22), dp(18))
-            background = Ui.rect(p.bgDeep, dp(22).toFloat(), Ui.alpha(p.accent, 120), dp(1))
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(28), dp(40), dp(28), dp(28))
+            background = android.graphics.drawable.GradientDrawable(
+                android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(Ui.mix(p.bgDeep, p.accent, 0.10f), p.bgDeep, p.bgDeep)
+            )
+            isClickable = true
         }
-        fun line(value: String, size: Float, color: Int, top: Int) = TextView(this).apply {
-            text = value; textSize = size; gravity = Gravity.CENTER
-            setTextColor(color)
-            box.addView(this, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(top) })
+        fun text(value: String, size: Float, color: Int, top: Int, strong: Boolean = false) =
+            TextView(this).apply {
+                text = value; textSize = size; gravity = Gravity.CENTER
+                setTextColor(color)
+                if (strong) typeface = bold
+                setLineSpacing(dp(3).toFloat(), 1f)
+                page.addView(this, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(top) })
+            }
+        fun space() = page.addView(View(this), LinearLayout.LayoutParams(1, 0, 1f))
+
+        space()
+        // Lambang: cincin berlapis; berputar selama maintenance, diam kalau sudah selesai.
+        val badge = android.widget.FrameLayout(this).apply {
+            background = Ui.rect(Ui.alpha(p.accent, 16), dp(70).toFloat(), Ui.alpha(p.accent, 45), dp(1))
         }
-        line(block.title, 18f, p.accent, 0)
-        line(block.message, 13f, Ui.alpha(p.text, 200), 10)
-        line(if (block.canUpdate) "Update Sekarang" else "Cek Lagi", 14f, p.onAccent, 20).apply {
-            setPadding(0, dp(13), 0, dp(13))
-            background = Ui.rect(p.accent, dp(14).toFloat())
-            setOnClickListener {
-                if (block.canUpdate) UpdateGate.openLink(this@MainActivity, block.link)
-                else UpdateGate.refresh(this@MainActivity) { renderGate() }
+        val inner = android.widget.FrameLayout(this).apply {
+            background = Ui.rect(Ui.alpha(p.accent, 34), dp(48).toFloat(), Ui.alpha(p.accent, 130), dp(1))
+        }
+        val icon = IconView(this, if (done) IconView.Icon.CHECK else IconView.Icon.RESET, p.accent, 2.4f)
+        inner.addView(icon, android.widget.FrameLayout.LayoutParams(dp(44), dp(44), Gravity.CENTER))
+        badge.addView(inner, android.widget.FrameLayout.LayoutParams(dp(96), dp(96), Gravity.CENTER))
+        page.addView(badge, LinearLayout.LayoutParams(dp(140), dp(140)))
+        if (!done) {
+            val spin = android.animation.ObjectAnimator.ofFloat(icon, View.ROTATION, 0f, 360f).apply {
+                duration = 2400
+                repeatCount = android.animation.ValueAnimator.INFINITE
+                interpolator = android.view.animation.LinearInterpolator()
+                start()
+            }
+            dialog.setOnDismissListener { spin.cancel() }
+        }
+
+        text(if (done) "PEMBARUAN TERSEDIA" else "SEDANG DALAM PERBAIKAN", 10.5f, p.accent, 26, true)
+            .letterSpacing = 0.2f
+        text(block.title, 23f, p.text, 10, true)
+        text(block.message, 13.5f, Ui.alpha(p.text, 175), 12)
+
+        val info = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(4), dp(16), dp(4))
+            background = Ui.rect(Ui.alpha(p.text, 10), dp(14).toFloat(), Ui.alpha(p.text, 26), dp(1))
+        }
+        fun infoRow(key: String, value: String) {
+            val row = LinearLayout(this).apply { setPadding(0, dp(10), 0, dp(10)) }
+            row.addView(TextView(this).apply {
+                text = key; textSize = 12f
+                setTextColor(Ui.alpha(p.text, 140))
+            }, LinearLayout.LayoutParams(0, -2, 1f))
+            row.addView(TextView(this).apply {
+                text = value; textSize = 12f; typeface = bold
+                setTextColor(p.text)
+            })
+            info.addView(row)
+        }
+        infoRow("Versi terpasang", UpdateGate.installedVersion(this).toString())
+        if (done) infoRow("Versi terbaru", UpdateGate.latestVersion(this).toString())
+        else infoRow("Status", "Dalam pengerjaan")
+        page.addView(info, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(24) })
+        space()
+
+        val button = text(if (done) "Update Aplikasi" else "Cek Status", 14.5f, p.onAccent, 0, true)
+        button.setPadding(0, dp(15), 0, dp(15))
+        button.background = Ui.rect(p.accent, dp(16).toFloat())
+        button.setOnClickListener {
+            if (done) UpdateGate.openLink(this, block.link)
+            else {
+                button.text = "Memeriksa…"
+                button.isEnabled = false
+                UpdateGate.refresh(this) {
+                    button.text = "Cek Status"
+                    button.isEnabled = true
+                    renderGate()
+                }
             }
         }
-        line("Keluar", 12.5f, Ui.alpha(p.text, 160), 8).apply {
-            setPadding(0, dp(10), 0, dp(6))
+        text("Keluar", 13f, Ui.alpha(p.text, 150), 6).apply {
+            setPadding(0, dp(12), 0, dp(4))
             setOnClickListener { finishAffinity() }
         }
-        dialog.setContentView(box)
-        dialog.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+
+        dialog.setContentView(page)
         dialog.show()
-        dialog.window?.setLayout((resources.displayMetrics.widthPixels * 0.86).toInt(), -2)
+        dialog.window?.setLayout(-1, -1)
         gateDialog = dialog
     }
 

@@ -30,13 +30,16 @@ object UpdateGate {
     fun installedVersion(ctx: Context): Long =
         PackageInfoCompat.getLongVersionCode(ctx.packageManager.getPackageInfo(ctx.packageName, 0))
 
+    fun latestVersion(ctx: Context): Long = prefs(ctx).getLong("latest", 0)
+
     /** null = aplikasi boleh dipakai. */
     fun current(ctx: Context): Block? {
         val p = prefs(ctx)
         val link = p.getString("link", null) ?: DEFAULT_LINK
+        val custom = p.getString("pesan", null)
         return when {
             p.getBoolean("maintenance", false) -> Block(
-                "Maintenance", "Aplikasi sedang dalam perbaikan.\nMohon tunggu sampai selesai.", false, link
+                "Maintenance", custom ?: "Aplikasi sedang dalam perbaikan.\nMohon tunggu sampai selesai.", false, link
             )
             p.getLong("latest", 0) > installedVersion(ctx) -> Block(
                 "Maintenance Sudah Selesai", "Silakan update aplikasinya untuk melanjutkan.", true, link
@@ -58,6 +61,7 @@ object UpdateGate {
                             .putBoolean("maintenance", json.optBoolean("maintenance", false))
                             .putLong("latest", json.optLong("versi_terbaru", 0))
                             .putString("link", json.optString("link").ifBlank { DEFAULT_LINK })
+                            .putString("pesan", json.optString("pesan").ifBlank { null })
                             .apply()
                     }
                 }
