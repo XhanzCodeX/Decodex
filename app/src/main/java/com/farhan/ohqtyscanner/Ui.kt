@@ -54,29 +54,35 @@ object Ui {
     }
 
     /** Urutan = nilai "menu_style" di pengaturan. */
-    val themeNames = listOf("Emerald", "Sapphire", "Graphite", "Crimson", "Navy Korporat", "Graphite Emas", "Slate Teal")
+    val themeNames = listOf("Emerald", "Sapphire", "Graphite", "Crimson", "Navy Korporat", "Graphite Emas", "Slate Teal", "Hacker Terminal")
+
+    /** Aksen khusus tema Hacker; dipakai FloatingPanel untuk memasang font monospace. */
+    val HACKER_ACCENT = Color.rgb(57, 255, 20)
 
     fun palette(style: Int): Palette = when (style) {
+        7 -> Palette(
+            HACKER_ACCENT, Color.rgb(0, 200, 70), Color.rgb(3, 10, 4), Color.rgb(0, 0, 0), Color.rgb(8, 20, 10), Color.rgb(12, 30, 15), Color.rgb(200, 255, 200), Color.rgb(0, 20, 0)
+        )
         1 -> Palette(
-            Color.rgb(100, 149, 240), Color.rgb(78, 122, 214), Color.rgb(17, 19, 24), Color.rgb(13, 15, 19), Color.rgb(27, 30, 37), Color.rgb(36, 40, 49), Color.rgb(237, 239, 243), Color.rgb(9, 14, 20)
+            Color.rgb(60, 185, 255), Color.rgb(90, 140, 255), Color.rgb(17, 19, 24), Color.rgb(13, 15, 19), Color.rgb(27, 30, 37), Color.rgb(36, 40, 49), Color.rgb(237, 239, 243), Color.rgb(9, 14, 20)
         )
         2 -> Palette(
-            Color.rgb(196, 202, 212), Color.rgb(160, 167, 180), Color.rgb(17, 19, 24), Color.rgb(13, 15, 19), Color.rgb(27, 30, 37), Color.rgb(36, 40, 49), Color.rgb(237, 239, 243), Color.rgb(9, 14, 20)
+            Color.rgb(220, 226, 238), Color.rgb(176, 186, 208), Color.rgb(17, 19, 24), Color.rgb(13, 15, 19), Color.rgb(27, 30, 37), Color.rgb(36, 40, 49), Color.rgb(237, 239, 243), Color.rgb(9, 14, 20)
         )
         3 -> Palette(
-            Color.rgb(224, 112, 128), Color.rgb(196, 90, 108), Color.rgb(17, 19, 24), Color.rgb(13, 15, 19), Color.rgb(27, 30, 37), Color.rgb(36, 40, 49), Color.rgb(237, 239, 243), Color.rgb(9, 14, 20)
+            Color.rgb(255, 82, 108), Color.rgb(255, 130, 80), Color.rgb(17, 19, 24), Color.rgb(13, 15, 19), Color.rgb(27, 30, 37), Color.rgb(36, 40, 49), Color.rgb(237, 239, 243), Color.rgb(9, 14, 20)
         )
         4 -> Palette(
-            Color.rgb(104, 164, 226), Color.rgb(76, 134, 198), Color.rgb(14, 23, 40), Color.rgb(10, 17, 31), Color.rgb(23, 35, 57), Color.rgb(32, 48, 76), Color.rgb(237, 239, 243), Color.rgb(9, 14, 20)
+            Color.rgb(70, 205, 255), Color.rgb(80, 145, 255), Color.rgb(14, 23, 40), Color.rgb(10, 17, 31), Color.rgb(23, 35, 57), Color.rgb(32, 48, 76), Color.rgb(237, 239, 243), Color.rgb(9, 14, 20)
         )
         5 -> Palette(
-            Color.rgb(201, 169, 106), Color.rgb(172, 141, 82), Color.rgb(17, 19, 24), Color.rgb(13, 15, 19), Color.rgb(27, 30, 37), Color.rgb(36, 40, 49), Color.rgb(237, 239, 243), Color.rgb(9, 14, 20)
+            Color.rgb(255, 200, 70), Color.rgb(255, 160, 55), Color.rgb(17, 19, 24), Color.rgb(13, 15, 19), Color.rgb(27, 30, 37), Color.rgb(36, 40, 49), Color.rgb(237, 239, 243), Color.rgb(9, 14, 20)
         )
         6 -> Palette(
-            Color.rgb(78, 176, 170), Color.rgb(59, 146, 142), Color.rgb(17, 19, 24), Color.rgb(13, 15, 19), Color.rgb(27, 30, 37), Color.rgb(36, 40, 49), Color.rgb(237, 239, 243), Color.rgb(9, 14, 20)
+            Color.rgb(45, 225, 210), Color.rgb(75, 180, 245), Color.rgb(17, 19, 24), Color.rgb(13, 15, 19), Color.rgb(27, 30, 37), Color.rgb(36, 40, 49), Color.rgb(237, 239, 243), Color.rgb(9, 14, 20)
         )
         else -> Palette(
-            Color.rgb(62, 180, 137), Color.rgb(47, 150, 114), Color.rgb(17, 19, 24), Color.rgb(13, 15, 19), Color.rgb(27, 30, 37), Color.rgb(36, 40, 49), Color.rgb(237, 239, 243), Color.rgb(9, 14, 20)
+            Color.rgb(0, 230, 130), Color.rgb(0, 200, 175), Color.rgb(17, 19, 24), Color.rgb(13, 15, 19), Color.rgb(27, 30, 37), Color.rgb(36, 40, 49), Color.rgb(237, 239, 243), Color.rgb(9, 14, 20)
         )
     }
 

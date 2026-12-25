@@ -116,6 +116,8 @@ class FloatingPanel(
     }
 
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+        // Tema Hacker: pasang monospace setelah layout, termasuk teks yang muncul belakangan.
+        if (accent == Ui.HACKER_ACCENT) { removeCallbacks(applyMono); post(applyMono) }
         val w = right - left; val h = bottom - top
         rain.layout(0, 0, w, h)
         content.layout(0, 0, content.measuredWidth, content.measuredHeight)
@@ -132,7 +134,7 @@ class FloatingPanel(
             floatArrayOf(0f, 0.6f, 0.9f, 0.985f, 1f))
         sweepPaint.shader = sweepShader
         borderPaint.shader = LinearGradient(0f, 0f, w.toFloat(), h.toFloat(),
-            intArrayOf(withAlpha(accent, 110), withAlpha(accent2, 30), withAlpha(accent, 60)),
+            intArrayOf(withAlpha(accent, 190), withAlpha(accent2, 60), withAlpha(accent, 130)),
             floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP)
     }
 
@@ -141,8 +143,35 @@ class FloatingPanel(
         val w = width.toFloat(); val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
         val r = cornerPx * panelScale
+        val breathe = 0.5f + 0.5f * sin(phase * 2.0 * PI).toFloat()
+        val boost = if (dragging) 1.8f else 1f
         val inset = dp(0.8f); rect.set(inset, inset, w - inset, h - inset)
+        // glow lembut di dalam tepi
+        glowPaint.strokeWidth = dp(7f)
+        glowPaint.alpha = (16 * (0.6f + breathe * 0.6f) * boost).toInt().coerceIn(0, 255)
+        canvas.drawRoundRect(rect, r, r, glowPaint)
+        glowPaint.strokeWidth = dp(2.5f)
+        glowPaint.alpha = (34 * (0.6f + breathe * 0.6f) * boost).toInt().coerceIn(0, 255)
+        canvas.drawRoundRect(rect, r, r, glowPaint)
         canvas.drawRoundRect(rect, r, r, borderPaint)
+        sweepShader?.let {
+            sweepMatrix.setRotate(phase * 360f, w / 2f, h / 2f); it.setLocalMatrix(sweepMatrix)
+            canvas.drawRoundRect(rect, r, r, sweepPaint)
+        }
+    }
+
+    private val monoFonts = arrayOf(
+        android.graphics.Typeface.MONOSPACE,
+        android.graphics.Typeface.create(android.graphics.Typeface.MONOSPACE, android.graphics.Typeface.BOLD)
+    )
+    private val applyMono = Runnable { setMono(this) }
+
+    private fun setMono(v: android.view.View) {
+        if (v is android.widget.TextView) {
+            val font = monoFonts[if (v.typeface?.isBold == true) 1 else 0]
+            if (v.typeface != font) v.typeface = font
+        }
+        if (v is android.view.ViewGroup) for (i in 0 until v.childCount) setMono(v.getChildAt(i))
     }
 
     private fun updateAnimator() {
