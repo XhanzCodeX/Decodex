@@ -854,11 +854,11 @@ class ScannerService : Service() {
         }
         val logo = FrameLayout(this).apply {
             background = Ui.grad(
-                intArrayOf(Ui.alpha(accent, 70), Ui.alpha(pal.accent2, 24)),
-                GradientDrawable.Orientation.TL_BR, dp(12).toFloat(), Ui.alpha(accent, 120), dp(1)
+                intArrayOf(accent, pal.accent2),
+                GradientDrawable.Orientation.TL_BR, dp(13).toFloat()
             )
         }
-        logo.addView(IconView(this, IconView.Icon.HEX, accent),
+        logo.addView(IconView(this, IconView.Icon.HEX, pal.onAccent),
             FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER))
         header.addView(logo, LinearLayout.LayoutParams(dp(38), dp(38)))
         val titleCol = LinearLayout(this).apply {
@@ -1023,7 +1023,7 @@ class ScannerService : Service() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(12), dp(10), dp(12), dp(10))
-            background = Ui.rect(Ui.alpha(accent, 18), dp(12).toFloat(), Ui.alpha(accent, 50), dp(1))
+            background = Ui.rect(pal.surface, dp(12).toFloat(), Ui.alpha(pal.text, 20), dp(1))
             layoutParams = LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(10) }
         }
         statusRow.addView(PulseDot(this, accent),
@@ -1089,7 +1089,7 @@ class ScannerService : Service() {
             setPadding(dp(12), dp(12), dp(5), dp(5))
         }
         val newPanel = FloatingPanel(
-            this, rain, content, grip, baseW, dp(20).toFloat(), accent, pal.accent2, menuScale
+            this, rain, content, grip, baseW, dp(24).toFloat(), accent, pal.accent2, menuScale
         ) { s, done -> onPanelScaled(s, done) }
         newPanel.background = Ui.grad(
             intArrayOf(
@@ -1123,12 +1123,15 @@ class ScannerService : Service() {
             setPadding(dp(14), dp(14), dp(12), dp(14))
             isClickable = true; isFocusable = true
             background = Ui.ripple(
-                Ui.alpha(pal.onAccent, 60),
-                Ui.grad(intArrayOf(pal.accent, pal.accent2), GradientDrawable.Orientation.LEFT_RIGHT, dp(16).toFloat()),
+                Ui.alpha(pal.accent, 70),
+                Ui.grad(
+                    intArrayOf(Ui.mix(pal.surfaceHi, pal.accent, 0.20f), pal.surfaceHi),
+                    GradientDrawable.Orientation.LEFT_RIGHT, dp(16).toFloat(), Ui.alpha(pal.accent, 95), dp(1)
+                ),
                 dp(16).toFloat()
             )
             val chip = FrameLayout(this@ScannerService).apply {
-                background = Ui.rect(Ui.alpha(pal.onAccent, 34), dp(12).toFloat())
+                background = Ui.grad(intArrayOf(pal.accent, pal.accent2), GradientDrawable.Orientation.TL_BR, dp(13).toFloat())
             }
             chip.addView(IconView(this@ScannerService, IconView.Icon.BOLT, pal.onAccent),
                 FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER))
@@ -1139,17 +1142,17 @@ class ScannerService : Service() {
             }
             col.addView(TextView(this@ScannerService).apply {
                 text = title; textSize = 14.5f
-                setTextColor(pal.onAccent)
+                setTextColor(pal.text)
                 typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
                 letterSpacing = .06f
             })
             col.addView(TextView(this@ScannerService).apply {
                 text = subtitle; textSize = 10f
-                setTextColor(Ui.alpha(pal.onAccent, 205))
+                setTextColor(Ui.alpha(pal.text, 160))
                 setPadding(0, dp(2), 0, 0)
             })
             addView(col)
-            addView(IconView(this@ScannerService, IconView.Icon.CHEVRON, Ui.alpha(pal.onAccent, 215), 2.4f),
+            addView(IconView(this@ScannerService, IconView.Icon.CHEVRON, pal.accent, 2.4f),
                 LinearLayout.LayoutParams(dp(18), dp(18)))
             pressable(0.97f)
             setOnClickListener { it.haptic(); action() }
@@ -1166,16 +1169,16 @@ class ScannerService : Service() {
             Ui.alpha(pal.accent, 70),
             Ui.grad(
                 intArrayOf(Ui.alpha(pal.surfaceHi, 215), Ui.alpha(pal.surface, 215)),
-                GradientDrawable.Orientation.TOP_BOTTOM, dp(14).toFloat(), Ui.alpha(pal.accent, 48), dp(1)
+                GradientDrawable.Orientation.TOP_BOTTOM, dp(18).toFloat(), Ui.alpha(pal.text, 20), dp(1)
             ),
-            dp(14).toFloat()
+            dp(18).toFloat()
         )
         val chip = FrameLayout(this@ScannerService).apply {
-            background = Ui.rect(Ui.alpha(pal.accent, 30), dp(10).toFloat())
+            background = Ui.rect(Ui.alpha(pal.accent, 34), dp(12).toFloat(), Ui.alpha(pal.accent, 70), dp(1))
         }
         chip.addView(IconView(this@ScannerService, icon, pal.accent),
             FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER))
-        addView(chip, LinearLayout.LayoutParams(dp(32), dp(32)))
+        addView(chip, LinearLayout.LayoutParams(dp(36), dp(36)))
         addView(TextView(this@ScannerService).apply {
             text = title; textSize = 12.5f
             setTextColor(pal.text)

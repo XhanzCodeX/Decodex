@@ -132,7 +132,7 @@ class FloatingPanel(
             floatArrayOf(0f, 0.6f, 0.9f, 0.985f, 1f))
         sweepPaint.shader = sweepShader
         borderPaint.shader = LinearGradient(0f, 0f, w.toFloat(), h.toFloat(),
-            intArrayOf(withAlpha(accent, 190), withAlpha(accent2, 60), withAlpha(accent, 130)),
+            intArrayOf(withAlpha(accent, 110), withAlpha(accent2, 30), withAlpha(accent, 60)),
             floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP)
     }
 
@@ -141,21 +141,8 @@ class FloatingPanel(
         val w = width.toFloat(); val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
         val r = cornerPx * panelScale
-        val breathe = 0.5f + 0.5f * sin(phase * 2.0 * PI).toFloat()
-        val boost = if (dragging) 1.8f else 1f
         val inset = dp(0.8f); rect.set(inset, inset, w - inset, h - inset)
-        // glow lembut di dalam tepi
-        glowPaint.strokeWidth = dp(7f)
-        glowPaint.alpha = (16 * (0.6f + breathe * 0.6f) * boost).toInt().coerceIn(0, 255)
-        canvas.drawRoundRect(rect, r, r, glowPaint)
-        glowPaint.strokeWidth = dp(2.5f)
-        glowPaint.alpha = (34 * (0.6f + breathe * 0.6f) * boost).toInt().coerceIn(0, 255)
-        canvas.drawRoundRect(rect, r, r, glowPaint)
         canvas.drawRoundRect(rect, r, r, borderPaint)
-        sweepShader?.let {
-            sweepMatrix.setRotate(phase * 360f, w / 2f, h / 2f); it.setLocalMatrix(sweepMatrix)
-            canvas.drawRoundRect(rect, r, r, sweepPaint)
-        }
     }
 
     private fun updateAnimator() {
