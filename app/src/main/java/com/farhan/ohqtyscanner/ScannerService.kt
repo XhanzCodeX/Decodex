@@ -1063,12 +1063,12 @@ class ScannerService : Service() {
                 })
             }
         val closeBtn = pillBtn(
-            IconView.Icon.CLOSE, "TUTUP", Ui.alpha(pal.text, 220),
-            pal.surfaceHi, Ui.alpha(pal.text, 30)
+            IconView.Icon.CLOSE, "TUTUP", Color.rgb(255, 112, 122),
+            Color.argb(45, 255, 70, 90), Color.argb(190, 255, 90, 105)
         ) { hideMenu() }
         val hideLogoBtn = pillBtn(
-            IconView.Icon.EYE_OFF, "SEMBUNYI", Ui.alpha(pal.text, 220),
-            pal.surfaceHi, Ui.alpha(pal.text, 30)
+            IconView.Icon.EYE_OFF, "SEMBUNYI", pal.accent,
+            Ui.alpha(pal.accent, 45), Ui.alpha(pal.accent, 190)
         ) { setBubbleHidden(true) }
         val bottomRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         bottomRow.addView(closeBtn, LinearLayout.LayoutParams(0, dp(44), 1f))
