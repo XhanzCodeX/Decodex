@@ -4057,22 +4057,23 @@ class ScannerService : Service() {
         val advice = when {
             google && !url.contains("googleapis.com") ->
                 "Key ini sepertinya milik Google Gemini, tapi server yang dipilih bukan Google. Buka Pengaturan, pilih Gemini, tempel key, lalu SIMPAN."
+            code == 400 && body.contains("image", ignoreCase = true) -> "Model ini tidak bisa membaca gambar. Pakai provider Gemini di Pengaturan."
             code == 401 || code == 403 -> "API key ditolak. Periksa key dan provider di Pengaturan."
             code == 404 -> "Model tidak tersedia. Pilih ulang provider di Pengaturan, lalu SIMPAN."
             code == 429 -> "Kuota habis atau terlalu sering. Coba lagi beberapa saat."
-            code >= 500 -> "Server AI sedang bermasalah. Coba lagi nanti."
+            code >= 500 -> "Server AI sedang penuh. Sudah dicoba beberapa kali, tunggu sebentar lalu kirim lagi."
             else -> detail
         }
         return "⚠ Gagal ($code)\n$advice"
     }
 
-    /** SCAN SEMUA: potret layar, pengguna memotong bagian soal, baru teksnya dibaca. */
-    private fun captureAndCropSoal(panel: View, soalInput: EditText) {
+    /** SCAN SEMUA: potret layar lalu pengguna memotong bagian soal. null = gagal memotret. */
+    private fun captureAndCropSoal(panel: View, done: (android.graphics.Bitmap?) -> Unit) {
         scope.launch {
             val shot = withContext(Dispatchers.IO) { grabFreshBitmap() ?: a11yScreenshot() }
             if (shot == null) {
                 panel.visibility = View.VISIBLE
-                soalInput.setText("⚠ Screenshot gagal. Aktifkan Screen Capture lalu coba lagi.")
+                done(null)
                 return@launch
             }
             val crop = CropView(this@ScannerService, shot, (resources.displayMetrics.heightPixels * 0.6).toInt())
@@ -4084,20 +4085,9 @@ class ScannerService : Service() {
                 body = { _ -> crop },
                 actions = listOf(
                     DialogAction("Batal", style = 0, action = { panel.visibility = View.VISIBLE }),
-                    DialogAction("Baca Soal", style = 1, action = {
-                        val part = crop.cropped()
+                    DialogAction("Pakai", style = 1, action = {
                         panel.visibility = View.VISIBLE
-                        soalInput.setText("⏳ Membaca soal…")
-                        scope.launch {
-                            val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
-                            val text = try {
-                                recognizer.process(InputImage.fromBitmap(part, 0)).await().text.trim()
-                            } catch (_: Exception) { "" } finally { recognizer.close() }
-                            soalInput.setText(
-                                if (text.isEmpty()) "⚠ Tidak ada teks di bagian itu. Potong ulang lebih pas."
-                                else text.take(1500)
-                            )
-                        }
+                        done(crop.cropped())
                     })
                 )
             )
@@ -4621,6 +4611,7 @@ class ScannerService : Service() {
                         return@launch
                     }
                     val client = OkHttpClient.Builder()
+                        .addInterceptor(AiRetry)
                         .connectTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
                         .readTimeout(60, java.util.concurrent.TimeUnit.SECONDS)
                         .build()
@@ -5016,6 +5007,34 @@ class ScannerService : Service() {
             )
             layoutParams = LinearLayout.LayoutParams(-1, -2).also { it.bottomMargin = dp(10) }
         }
+        // Hasil Scan Semua: gambar potongan yang akan dibaca langsung oleh AI.
+        var soalImage: String? = null
+        val soalPreview = ImageView(this).apply {
+            adjustViewBounds = true
+            maxHeight = dp(180)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            visibility = View.GONE
+        }
+        fun setSoalImage(part: android.graphics.Bitmap?) {
+            if (part == null) {
+                soalImage = null
+                soalPreview.visibility = View.GONE
+                soalInput.hint = "Soal akan muncul di sini setelah SCAN…\nAtau ketik/paste soal manual."
+                return
+            }
+            val side = maxOf(part.width, part.height)
+            val small = if (side <= 1600) part
+                else MotifStore.smoothDownscale(part, maxOf(1, part.width * 1600 / side), maxOf(1, part.height * 1600 / side))
+            val out = java.io.ByteArrayOutputStream()
+            small.compress(android.graphics.Bitmap.CompressFormat.JPEG, 90, out)
+            soalImage = android.util.Base64.encodeToString(out.toByteArray(), android.util.Base64.NO_WRAP)
+            soalPreview.setImageBitmap(small)
+            soalPreview.visibility = View.VISIBLE
+            soalInput.setText("")
+            soalInput.hint = "Gambar siap. Tekan JAWAB (boleh tambah catatan di sini)."
+        }
+        soalPreview.setOnClickListener { setSoalImage(null) } // ketuk gambar = buang
+        body.addView(soalPreview, LinearLayout.LayoutParams(-1, -2))
         body.addView(soalInput)
 
         // Jawaban area
@@ -5120,6 +5139,7 @@ class ScannerService : Service() {
             if (soal.isBlank()) return
             jawabanText.text = "⏳ AI sedang menjawab…"
             jawabBtn.isEnabled = false
+            val image = soalImage
 
             val systemPrompt = """Kamu adalah asisten pintar yang ahli menjawab berbagai soal pelajaran.
 Instruksi:
@@ -5133,6 +5153,7 @@ Instruksi:
             scope.launch(Dispatchers.IO) {
                 try {
                     val client = OkHttpClient.Builder()
+                        .addInterceptor(AiRetry)
                         .connectTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
                         .readTimeout(60, java.util.concurrent.TimeUnit.SECONDS)
                         .build()
@@ -5147,6 +5168,10 @@ Instruksi:
                         "gemini" -> {
                             val parts = JSONArray()
                             parts.put(JSONObject().put("text", "$systemPrompt\n\nSoal:\n$soal"))
+                            image?.let {
+                                parts.put(JSONObject().put("inline_data",
+                                    JSONObject().put("mime_type", "image/jpeg").put("data", it)))
+                            }
                             val contents = JSONArray()
                             contents.put(JSONObject().put("role", "user").put("parts", parts))
                             val body = JSONObject().put("contents", contents).toString()
@@ -5166,7 +5191,11 @@ Instruksi:
                         }
                         "anthropic" -> {
                             val messagesArr = JSONArray()
-                            messagesArr.put(JSONObject().put("role", "user").put("content", "Soal:\n$soal"))
+                            val anthropicContent: Any = if (image == null) "Soal:\n$soal" else JSONArray()
+                                .put(JSONObject().put("type", "image").put("source",
+                                    JSONObject().put("type", "base64").put("media_type", "image/jpeg").put("data", image)))
+                                .put(JSONObject().put("type", "text").put("text", "Soal:\n$soal"))
+                            messagesArr.put(JSONObject().put("role", "user").put("content", anthropicContent))
                             val body = JSONObject()
                                 .put("model", API_MODEL)
                                 .put("max_tokens", 1024)
@@ -5188,7 +5217,11 @@ Instruksi:
                         else -> {
                             val messagesArr = JSONArray()
                             messagesArr.put(JSONObject().put("role", "system").put("content", systemPrompt))
-                            messagesArr.put(JSONObject().put("role", "user").put("content", "Soal:\n$soal"))
+                            val userContent: Any = if (image == null) "Soal:\n$soal" else JSONArray()
+                                .put(JSONObject().put("type", "text").put("text", "Soal:\n$soal"))
+                                .put(JSONObject().put("type", "image_url")
+                                    .put("image_url", JSONObject().put("url", "data:image/jpeg;base64,$image")))
+                            messagesArr.put(JSONObject().put("role", "user").put("content", userContent))
                             val body = JSONObject()
                                 .put("model", API_MODEL)
                                 .put("max_tokens", 1024)
@@ -5290,8 +5323,11 @@ Instruksi:
             // Sembunyikan panel, lalu pengguna seret kotak di area yang mau di-scan.
             root.visibility = android.view.View.GONE
             startRegionSelect(
-                onRegion = { rect -> doScan(rect) },
-                onAll = { captureAndCropSoal(root, soalInput) },
+                onRegion = { rect -> setSoalImage(null); doScan(rect) },
+                onAll = { captureAndCropSoal(root) { part ->
+                    if (part == null) soalInput.setText("⚠ Screenshot gagal. Aktifkan Screen Capture lalu coba lagi.")
+                    else setSoalImage(part)
+                } },
                 onCancel = { root.visibility = android.view.View.VISIBLE }
             )
         }
@@ -5300,7 +5336,7 @@ Instruksi:
         jawabBtn.setOnClickListener {
             it.haptic()
             val soal = soalInput.text.toString().trim()
-            if (soal.isBlank() || soal.startsWith("⏳") || soal.startsWith("⚠")) {
+            if (soalImage == null && (soal.isBlank() || soal.startsWith("⏳") || soal.startsWith("⚠"))) {
                 jawabanText.text = "⚠ Scan dulu soalnya, atau ketik manual."
                 return@setOnClickListener
             }
@@ -5308,7 +5344,7 @@ Instruksi:
                 jawabanText.text = "⚠ API Key belum diisi!\nBuka Pengaturan → isi API Key → SIMPAN."
                 return@setOnClickListener
             }
-            askAI(soal)
+            askAI(if (soal.isBlank()) "Baca soal pada gambar, lalu jawab." else soal)
         }
 
         // ── COPY jawaban ─────────────────────────────────────────────

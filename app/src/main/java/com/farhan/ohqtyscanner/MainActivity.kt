@@ -193,7 +193,7 @@ class MainActivity : Activity() {
 
     private fun idleMessage() =
         if (ScannerService.captureActive)
-            "Scanner aktif. Buka CloudSuite, tekan bubble AI, lalu pilih OTOMATIS atau MANUAL."
+            "Buka CloudSuite, lalu ketuk bubble AI."
         else "Siapkan izin untuk mengaktifkan floating scanner."
 
     private fun refreshStates() {
@@ -297,8 +297,8 @@ class MainActivity : Activity() {
     private fun buildStatusCard(): View {
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(18), dp(16), dp(18), dp(18))
-            background = glass(22, strong = true)
+            setPadding(dp(16), dp(12), dp(16), dp(14))
+            background = glass(18, strong = true)
         }
 
         val top = LinearLayout(this).apply {
@@ -325,17 +325,12 @@ class MainActivity : Activity() {
         top.addView(progressLabel)
         card.addView(top)
 
-        card.addView(View(this).apply { setBackgroundColor(Ui.alpha(p.text, 22)) },
-            LinearLayout.LayoutParams(-1, dp(1)).also { it.topMargin = dp(14) })
-
         info = TypewriterTextView(this).apply {
-            textSize = 12.5f
+            textSize = 11.5f
             setTextColor(Ui.alpha(p.text, 215))
             setLineSpacing(0f, 1.3f)
-            minLines = 2
-            isAllCaps = true // satu ukuran huruf, rapi
         }
-        card.addView(info, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(14) })
+        card.addView(info, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(6) })
 
         val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         for (i in 0 until 3) {
@@ -345,15 +340,7 @@ class MainActivity : Activity() {
                 if (i > 0) it.marginStart = dp(6)
             })
         }
-        card.addView(bar, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(16) })
-        val names = LinearLayout(this)
-        listOf("Overlay", "Aksesibilitas", "Capture").forEach { name ->
-            names.addView(TextView(this).apply {
-                text = name; textSize = 9.5f; gravity = Gravity.CENTER
-                setTextColor(Ui.alpha(p.text, 120))
-            }, LinearLayout.LayoutParams(0, -2, 1f))
-        }
-        card.addView(names, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(6) })
+        card.addView(bar, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(10) })
         return card
     }
 
@@ -601,6 +588,36 @@ class MainActivity : Activity() {
         }
     }
 
+    /** Tiga kontak developer dengan logonya, dipakai di layar maintenance. */
+    private fun buildContacts(): View {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(4), dp(14), dp(4))
+            background = Ui.rect(Ui.alpha(p.text, 10), dp(14).toFloat(), Ui.alpha(p.text, 26), dp(1))
+        }
+        listOf(
+            Triple("logo_gmail", "farhankautsar89@gmail.com", "mailto:farhankautsar89@gmail.com"),
+            Triple("logo_instagram", "FarhanKautsarr", "https://instagram.com/FarhanKautsarr"),
+            Triple("logo_github", "Xhanzcodex", "https://github.com/Xhanzcodex")
+        ).forEach { (logo, value, link) ->
+            val row = LinearLayout(this).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(9), 0, dp(9))
+                setOnClickListener { UpdateGate.openLink(this@MainActivity, link) }
+            }
+            val id = resources.getIdentifier(logo, "drawable", packageName)
+            row.addView(android.widget.ImageView(this).apply { if (id != 0) setImageResource(id) },
+                LinearLayout.LayoutParams(dp(22), dp(22)))
+            row.addView(TextView(this).apply {
+                text = value; textSize = 12f; maxLines = 1
+                setTextColor(p.text)
+            }, LinearLayout.LayoutParams(0, -2, 1f).also { it.marginStart = dp(12) })
+            row.addView(TextView(this).apply { text = "↗"; setTextColor(p.accent) })
+            card.addView(row)
+        }
+        return card
+    }
+
     private fun renderGate() {
         if (isFinishing || isDestroyed) return
         val block = UpdateGate.current(this)
@@ -617,7 +634,7 @@ class MainActivity : Activity() {
         val page = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(dp(28), dp(40), dp(28), dp(28))
+            setPadding(dp(26), dp(24), dp(26), dp(20))
             background = android.graphics.drawable.GradientDrawable(
                 android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM,
                 intArrayOf(Ui.mix(p.bgDeep, p.accent, 0.10f), p.bgDeep, p.bgDeep)
@@ -637,15 +654,15 @@ class MainActivity : Activity() {
         space()
         // Lambang: cincin berlapis; berputar selama maintenance, diam kalau sudah selesai.
         val badge = android.widget.FrameLayout(this).apply {
-            background = Ui.rect(Ui.alpha(p.accent, 16), dp(70).toFloat(), Ui.alpha(p.accent, 45), dp(1))
+            background = Ui.rect(Ui.alpha(p.accent, 16), dp(56).toFloat(), Ui.alpha(p.accent, 45), dp(1))
         }
         val inner = android.widget.FrameLayout(this).apply {
             background = Ui.rect(Ui.alpha(p.accent, 34), dp(48).toFloat(), Ui.alpha(p.accent, 130), dp(1))
         }
         val icon = IconView(this, if (done) IconView.Icon.CHECK else IconView.Icon.RESET, p.accent, 2.4f)
         inner.addView(icon, android.widget.FrameLayout.LayoutParams(dp(44), dp(44), Gravity.CENTER))
-        badge.addView(inner, android.widget.FrameLayout.LayoutParams(dp(96), dp(96), Gravity.CENTER))
-        page.addView(badge, LinearLayout.LayoutParams(dp(140), dp(140)))
+        badge.addView(inner, android.widget.FrameLayout.LayoutParams(dp(78), dp(78), Gravity.CENTER))
+        page.addView(badge, LinearLayout.LayoutParams(dp(112), dp(112)))
         if (!done) {
             val spin = android.animation.ObjectAnimator.ofFloat(icon, View.ROTATION, 0f, 360f).apply {
                 duration = 2400
@@ -681,7 +698,9 @@ class MainActivity : Activity() {
         infoRow("Versi terpasang", UpdateGate.installedVersion(this).toString())
         if (done) infoRow("Versi terbaru", UpdateGate.latestVersion(this).toString())
         else infoRow("Status", "Dalam pengerjaan")
-        page.addView(info, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(24) })
+        page.addView(info, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(18) })
+        text("CONTACT DEVELOPER", 10f, p.accent, 18, true).letterSpacing = 0.18f
+        page.addView(buildContacts(), LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(8) })
         space()
 
         val button = text(if (done) "Update Aplikasi" else "Cek Status", 14.5f, p.onAccent, 0, true)
@@ -708,7 +727,12 @@ class MainActivity : Activity() {
             setOnClickListener { finishAffinity() }
         }
 
-        dialog.setContentView(page)
+        val scroller = android.widget.ScrollView(this).apply {
+            isFillViewport = true
+            setBackgroundColor(p.bgDeep)
+            addView(page)
+        }
+        dialog.setContentView(scroller)
         dialog.show()
         dialog.window?.setLayout(-1, -1)
         gateDialog = dialog
@@ -768,7 +792,7 @@ class MainActivity : Activity() {
                 putExtra("projectionData", data)
             }
             startForegroundService(svc)
-            info.typeText("Scanner aktif. Buka CloudSuite, tekan bubble AI, lalu pilih OTOMATIS atau MANUAL.")
+            info.typeText("Buka CloudSuite, lalu ketuk bubble AI.")
             // Service butuh sesaat untuk benar-benar memulai capture.
             handler.postDelayed({ refreshStates() }, 700L)
             handler.postDelayed({ refreshStates() }, 1800L)
