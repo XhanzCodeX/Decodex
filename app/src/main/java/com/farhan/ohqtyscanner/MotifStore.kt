@@ -578,7 +578,7 @@ object MotifStore {
                     // Warna polos: nilai dari warnanya saja. Selain itu pola dulu, warna
                     // mengurangi skor di atas toleransi 3 (pengaruh lampu).
                     if (bothSolid) color * 0.04f
-                    else patternGap + (color - 3f).coerceAtLeast(0f) * 0.025f +
+                    else patternGap + (color - 5f).coerceAtLeast(0f) * 0.02f +
                         (if (mismatch) 0.2f else 0f)
                 }
                 m to (gap.coerceAtMost(1f) * 1000).toInt()
@@ -600,7 +600,7 @@ object MotifStore {
 
     /** Selisih warna Lab. Untuk motif berpola, terang-gelap dibobot 0,7 (tergantung lampu). */
     private fun colorDistance(a: DoubleArray, b: DoubleArray, bothSolid: Boolean): Float {
-        val dl = (a[0] - b[0]) * if (bothSolid) 1.0 else 0.7
+        val dl = (a[0] - b[0]) * if (bothSolid) 1.0 else 0.5
         val da = a[1] - b[1]
         val db = a[2] - b[2]
         return kotlin.math.sqrt(dl * dl + da * da + db * db).toFloat()

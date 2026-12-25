@@ -1,12 +1,14 @@
 package com.farhan.ohqtyscanner
 
 import android.content.Context
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.RadialGradient
+import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.SweepGradient
 import android.graphics.Typeface
@@ -39,14 +41,12 @@ class BubbleView(context: Context, private var pal: Ui.Palette) : FrameLayout(co
     }
 
     /** Radius badan bubble (dp). Sisa ruang di jendela dipakai untuk gelombang pulse. */
-    private val bodyR = 26f * d
+    private val bodyR = 29f * d
+    private val art = BitmapFactory.decodeResource(resources, R.drawable.bubble_decodex)
+    private val artPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
 
     init {
         setWillNotDraw(false)
-        addView(icon, FrameLayout.LayoutParams((21 * d).toInt(), (21 * d).toInt(), Gravity.CENTER))
-        icon.translationY = -6f * d
-        addView(label, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
-        label.translationY = 12f * d
         applyPalette(pal)
         loopAnimator(2800L, reverse = false) { phase = it; invalidate() }
     }
@@ -94,6 +94,7 @@ class BubbleView(context: Context, private var pal: Ui.Palette) : FrameLayout(co
         }
         canvas.drawCircle(cx, cy, bodyR * 1.55f, haloPaint)
         canvas.drawCircle(cx, cy, bodyR, bodyPaint)
+        canvas.drawBitmap(art, null, RectF(cx - bodyR, cy - bodyR, cx + bodyR, cy + bodyR), artPaint)
         sweep?.let {
             sweepMatrix.setRotate(phase * 360f, cx, cy); it.setLocalMatrix(sweepMatrix)
         }

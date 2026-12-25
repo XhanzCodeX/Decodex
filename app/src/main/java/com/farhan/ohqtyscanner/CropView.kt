@@ -10,6 +10,8 @@ class CropView(context: Context, private val bitmap: Bitmap, private val maxHeig
     /** Jarak awal kotak dari tepi foto (bagian dari lebar/tinggi). */
     var insetX = 0.2f
     var insetY = 0.35f
+    /** Kotak awal dalam koordinat foto; null = pakai insetX/insetY. */
+    var initial: Rect? = null
     private val image = RectF()
     private val box = RectF()
     private val d = resources.displayMetrics.density
@@ -30,7 +32,12 @@ class CropView(context: Context, private val bitmap: Bitmap, private val maxHeig
         val ih = bitmap.height * scale
         image.set((w - iw) / 2, (h - ih) / 2, (w + iw) / 2, (h + ih) / 2)
         box.set(image)
-        box.inset(iw * insetX, ih * insetY)
+        val start = initial
+        if (start == null) box.inset(iw * insetX, ih * insetY)
+        else box.set(
+            image.left + start.left * scale, image.top + start.top * scale,
+            image.left + start.right * scale, image.top + start.bottom * scale
+        )
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -77,6 +84,14 @@ class CropView(context: Context, private val bitmap: Bitmap, private val maxHeig
         lastX = e.x
         lastY = e.y
         return true
+    }
+
+    /** Posisi kotak dalam koordinat foto. */
+    fun selection(): Rect {
+        if (image.width() <= 0f) return Rect(0, 0, bitmap.width, bitmap.height)
+        val k = bitmap.width / image.width()
+        return Rect(((box.left - image.left) * k).toInt(), ((box.top - image.top) * k).toInt(),
+            ((box.right - image.left) * k).toInt(), ((box.bottom - image.top) * k).toInt())
     }
 
     /** Bagian foto asli di dalam kotak. */

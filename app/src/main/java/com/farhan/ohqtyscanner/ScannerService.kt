@@ -586,6 +586,9 @@ class ScannerService : Service() {
         }
         val root = android.widget.FrameLayout(this)
         root.addView(RegionSelectView(this, neon, "Seret untuk pilih bagian yang mau di-scan") { rect ->
+            val origin = IntArray(2)
+            root.getLocationOnScreen(origin)
+            rect.offset(origin[0], origin[1])
             endRegionSelect()
             // Beri waktu overlay hilang dulu supaya tidak ikut tertangkap.
             handler.postDelayed({ onRegion(rect) }, 250)
@@ -681,8 +684,9 @@ class ScannerService : Service() {
                 lastScreenshot?.recycle()
                 lastScreenshot = bmp.copy(Bitmap.Config.ARGB_8888, false)
                 val dm = resources.displayMetrics
-                val sxk = bmp.width.toFloat() / dm.widthPixels
-                val syk = bmp.height.toFloat() / dm.heightPixels
+                val real = realScreen()
+                val sxk = bmp.width.toFloat() / real.x
+                val syk = bmp.height.toFloat() / real.y
                 val r = android.graphics.Rect(
                     (region.left * sxk).toInt(), (region.top * syk).toInt(),
                     (region.right * sxk).toInt(), (region.bottom * syk).toInt()
@@ -3836,7 +3840,7 @@ class ScannerService : Service() {
                 }
                 // Di bawah 40% dianggap tidak ada di database.
                 if (MotifStore.similarityPercent(matches.first().second) < 40) {
-                    showMotifNotFound(bmp)
+                    showMotifNotFound(bmp, matches.first().first)
                     return@closeThen
                 }
                 showMotifMatchResultWithPhotos(bmp, matches)
@@ -3970,7 +3974,7 @@ class ScannerService : Service() {
     private val openOverlays = mutableSetOf<View>()
     private var zoomRoot: View? = null
 
-    private fun showMotifNotFound(bmp: android.graphics.Bitmap) {
+    private fun showMotifNotFound(bmp: android.graphics.Bitmap, closest: MotifEntry) {
         val pal = currentPal()
         val warn = Color.rgb(255, 184, 76)
         val bold = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
@@ -4000,7 +4004,7 @@ class ScannerService : Service() {
                         setTextColor(pal.text); typeface = bold
                     }, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(14) })
                     addView(TextView(this@ScannerService).apply {
-                        text = "Belum ada motif seperti ini di database. Coba foto ulang, atau daftarkan sebagai motif baru."
+                        text = "Yang paling dekat: ${closest.name}. Kalau memang itu, daftarkan foto ini dengan kode tersebut."
                         textSize = 12f; gravity = Gravity.CENTER
                         setTextColor(Ui.alpha(pal.text, 160))
                     }, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(6) })
@@ -4068,31 +4072,65 @@ class ScannerService : Service() {
     }
 
     /** SCAN SEMUA: potret layar lalu pengguna memotong bagian soal. null = gagal memotret. */
-    private fun captureAndCropSoal(panel: View, done: (android.graphics.Bitmap?) -> Unit) {
+    private fun realScreen(): android.graphics.Point {
+        val p = android.graphics.Point()
+        @Suppress("DEPRECATION") wm.defaultDisplay.getRealSize(p)
+        return p
+    }
+
+    /** Potret layar lalu buka pemotong. [region] = kotak yang diseret pengguna (koordinat layar). */
+    private fun captureAndCropSoal(panel: View, region: android.graphics.Rect?,
+                                   done: (android.graphics.Bitmap?, android.graphics.Bitmap?, android.graphics.Rect?) -> Unit) {
         scope.launch {
             val shot = withContext(Dispatchers.IO) { grabFreshBitmap() ?: a11yScreenshot() }
             if (shot == null) {
                 panel.visibility = View.VISIBLE
-                done(null)
+                done(null, null, null)
                 return@launch
             }
-            val crop = CropView(this@ScannerService, shot, (resources.displayMetrics.heightPixels * 0.6).toInt())
-            crop.insetX = 0.06f
-            crop.insetY = 0.2f
-            themedDialogWindow(
-                title = "Potong Bagian Soal", icon = IconView.Icon.CAPTURE, widthDp = 330,
-                message = "Geser kotak atau tarik sudutnya.",
-                body = { _ -> crop },
-                actions = listOf(
-                    DialogAction("Batal", style = 0, action = { panel.visibility = View.VISIBLE }),
-                    DialogAction("Pakai", style = 1, action = {
-                        panel.visibility = View.VISIBLE
-                        done(crop.cropped())
-                    })
-                )
-            )
+            if (region == null) {
+                cropSoal(panel, shot, null, done)
+                return@launch
+            }
+            val real = realScreen()
+            val kx = shot.width.toFloat() / real.x
+            val ky = shot.height.toFloat() / real.y
+            val r = android.graphics.Rect((region.left * kx).toInt(), (region.top * ky).toInt(),
+                (region.right * kx).toInt(), (region.bottom * ky).toInt())
+            panel.visibility = View.VISIBLE
+            if (r.intersect(0, 0, shot.width, shot.height) && r.width() > 8 && r.height() > 8) {
+                done(Bitmap.createBitmap(shot, r.left, r.top, r.width(), r.height()), shot, r)
+            } else done(null, null, null)
         }
     }
+
+    private fun cropSoal(panel: View, shot: android.graphics.Bitmap, start: android.graphics.Rect?,
+                         done: (android.graphics.Bitmap?, android.graphics.Bitmap?, android.graphics.Rect?) -> Unit) {
+        val crop = CropView(this, shot, (resources.displayMetrics.heightPixels * 0.6).toInt())
+        crop.insetX = 0.06f
+        crop.insetY = 0.2f
+        crop.initial = start
+        themedDialogWindow(
+            title = "Potong Bagian Soal", icon = IconView.Icon.CAPTURE, widthDp = 330,
+            message = "Geser kotak atau tarik sudutnya.",
+            body = { _ -> crop },
+            actions = listOf(
+                DialogAction("Batal", style = 0, action = { panel.visibility = View.VISIBLE }),
+                DialogAction("Pakai", style = 1, action = {
+                    panel.visibility = View.VISIBLE
+                    done(crop.cropped(), shot, crop.selection())
+                })
+            )
+        )
+    }
+
+    /** Jawaban AI tanpa tanda markdown (**, ##, *). */
+    private fun cleanAnswer(text: String): String = text
+        .replace(Regex("(?m)^\\s{0,3}#{1,6}\\s*"), "")
+        .replace(Regex("(?m)^(\\s*)[*-]\\s+"), "$1• ")
+        .replace("**", "").replace("__", "").replace("`", "")
+        .replace(Regex("\\*(\\S[^*\\n]*?)\\*"), "$1")
+        .trim()
 
     /** Tampilkan foto selayar penuh di atas dialog; tombol TUTUP untuk kembali. */
     private fun showPhotoZoom(bmp: android.graphics.Bitmap, label: String) {
@@ -5015,6 +5053,9 @@ class ScannerService : Service() {
             scaleType = ImageView.ScaleType.FIT_CENTER
             visibility = View.GONE
         }
+        var soalShot: android.graphics.Bitmap? = null
+        var soalRect: android.graphics.Rect? = null
+        var soalOcr = ""
         fun setSoalImage(part: android.graphics.Bitmap?) {
             if (part == null) {
                 soalImage = null
@@ -5029,12 +5070,31 @@ class ScannerService : Service() {
             small.compress(android.graphics.Bitmap.CompressFormat.JPEG, 90, out)
             soalImage = android.util.Base64.encodeToString(out.toByteArray(), android.util.Base64.NO_WRAP)
             soalPreview.setImageBitmap(small)
+            // Teks cadangan untuk provider yang tidak bisa membaca gambar.
+            soalOcr = ""
+            scope.launch {
+                val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+                soalOcr = try { recognizer.process(InputImage.fromBitmap(small, 0)).await().text }
+                    catch (_: Exception) { "" } finally { recognizer.close() }
+            }
             soalPreview.visibility = View.VISIBLE
             soalInput.setText("")
-            soalInput.hint = "Gambar siap. Tekan JAWAB (boleh tambah catatan di sini)."
+            soalInput.hint = "Ketuk gambar untuk potong ulang. Lalu tekan JAWAB."
         }
-        soalPreview.setOnClickListener { setSoalImage(null) } // ketuk gambar = buang
-        body.addView(soalPreview, LinearLayout.LayoutParams(-1, -2))
+        val applyCrop: (android.graphics.Bitmap?, android.graphics.Bitmap?, android.graphics.Rect?) -> Unit =
+            { part, shot, rect ->
+                if (part == null) soalInput.setText("⚠ Screenshot gagal. Aktifkan Screen Capture lalu coba lagi.")
+                else { soalShot = shot; soalRect = rect; setSoalImage(part) }
+            }
+        soalPreview.setOnClickListener {
+            val shot = soalShot ?: return@setOnClickListener
+            it.haptic()
+            root.visibility = View.GONE
+            cropSoal(root, shot, soalRect, applyCrop)
+        }
+        soalPreview.background = Ui.rect(Ui.alpha(accent, 14), dp(14).toFloat(), Ui.alpha(accent, 90), dp(1))
+        soalPreview.setPadding(dp(6), dp(6), dp(6), dp(6))
+        body.addView(soalPreview, LinearLayout.LayoutParams(-1, -2).also { it.bottomMargin = dp(8) })
         body.addView(soalInput)
 
         // Jawaban area
@@ -5080,9 +5140,9 @@ class ScannerService : Service() {
             isClickable = true; isFocusable = true; pressable(0.95f)
         }
 
-        val scanBtn  = quizBtn("📷 SCAN LAYAR")
-        val jawabBtn = quizBtn("⚡ JAWAB", filled = true)
-        val copyBtn  = quizBtn("📋 COPY")
+        val scanBtn  = quizBtn("SCAN LAYAR")
+        val jawabBtn = quizBtn("JAWAB", filled = true)
+        val copyBtn  = quizBtn("SALIN")
 
         btnRow.addView(scanBtn,  LinearLayout.LayoutParams(-2, -2))
         btnRow.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
@@ -5139,7 +5199,9 @@ class ScannerService : Service() {
             if (soal.isBlank()) return
             jawabanText.text = "⏳ AI sedang menjawab…"
             jawabBtn.isEnabled = false
-            val image = soalImage
+            val vision = listOf("googleapis.com", "anthropic.com", "api.openai.com", "openrouter.ai")
+                .any { API_URL.contains(it) }
+            val image = if (vision) soalImage else null
 
             val systemPrompt = """Kamu adalah asisten pintar yang ahli menjawab berbagai soal pelajaran.
 Instruksi:
@@ -5244,7 +5306,7 @@ Instruksi:
                     }
 
                     handler.post {
-                        jawabanText.text = reply
+                        jawabanText.text = cleanAnswer(reply)
                         jawabBtn.isEnabled = true
                         // Simpan ke riwayat
                         quizHistory.add(0, QuizEntry(soal, reply))
@@ -5323,11 +5385,8 @@ Instruksi:
             // Sembunyikan panel, lalu pengguna seret kotak di area yang mau di-scan.
             root.visibility = android.view.View.GONE
             startRegionSelect(
-                onRegion = { rect -> setSoalImage(null); doScan(rect) },
-                onAll = { captureAndCropSoal(root) { part ->
-                    if (part == null) soalInput.setText("⚠ Screenshot gagal. Aktifkan Screen Capture lalu coba lagi.")
-                    else setSoalImage(part)
-                } },
+                onRegion = { rect -> captureAndCropSoal(root, rect, applyCrop) },
+                onAll = { captureAndCropSoal(root, null, applyCrop) },
                 onCancel = { root.visibility = android.view.View.VISIBLE }
             )
         }
@@ -5344,7 +5403,15 @@ Instruksi:
                 jawabanText.text = "⚠ API Key belum diisi!\nBuka Pengaturan → isi API Key → SIMPAN."
                 return@setOnClickListener
             }
-            askAI(if (soal.isBlank()) "Baca soal pada gambar, lalu jawab." else soal)
+            val canSee = listOf("googleapis.com", "anthropic.com", "api.openai.com", "openrouter.ai")
+                .any { API_URL.contains(it) }
+            if (soalImage != null && !canSee) {
+                if (soalOcr.isBlank()) {
+                    jawabanText.text = "⚠ Provider ini tidak bisa membaca gambar dan teksnya tidak terbaca. Potong ulang atau pakai Gemini."
+                    return@setOnClickListener
+                }
+                askAI((soal + "\n" + soalOcr).trim().take(1500))
+            } else askAI(if (soal.isBlank()) "Baca soal pada gambar, lalu jawab." else soal)
         }
 
         // ── COPY jawaban ─────────────────────────────────────────────
@@ -5355,7 +5422,7 @@ Instruksi:
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
             cm.setPrimaryClip(android.content.ClipData.newPlainText("Jawaban AI", jawaban))
             copyBtn.text = "✓ COPIED"
-            handler.postDelayed({ copyBtn.text = "📋 COPY" }, 1500)
+            handler.postDelayed({ copyBtn.text = "SALIN" }, 1500)
         }
 
         // ── CLOSE ────────────────────────────────────────────────────
