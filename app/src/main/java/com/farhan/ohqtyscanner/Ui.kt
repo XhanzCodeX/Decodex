@@ -58,74 +58,25 @@ object Ui {
 
     fun palette(style: Int): Palette = when (style) {
         1 -> Palette(
-            Color.rgb(91, 156, 246),
-            Color.rgb(116, 130, 232),
-            Color.rgb(13, 18, 28),
-            Color.rgb(8, 11, 19),
-            Color.rgb(22, 30, 45),
-            Color.rgb(32, 43, 63),
-            Color.rgb(231, 237, 247),
-            Color.rgb(6, 18, 40)
+            Color.rgb(100, 149, 240), Color.rgb(78, 122, 214), Color.rgb(17, 19, 24), Color.rgb(13, 15, 19), Color.rgb(27, 30, 37), Color.rgb(36, 40, 49), Color.rgb(237, 239, 243), Color.rgb(9, 14, 20)
         )
         2 -> Palette(
-            Color.rgb(203, 208, 218),
-            Color.rgb(148, 156, 171),
-            Color.rgb(19, 20, 23),
-            Color.rgb(12, 13, 15),
-            Color.rgb(30, 32, 36),
-            Color.rgb(43, 45, 51),
-            Color.rgb(238, 239, 242),
-            Color.rgb(18, 19, 22)
+            Color.rgb(196, 202, 212), Color.rgb(160, 167, 180), Color.rgb(17, 19, 24), Color.rgb(13, 15, 19), Color.rgb(27, 30, 37), Color.rgb(36, 40, 49), Color.rgb(237, 239, 243), Color.rgb(9, 14, 20)
         )
         3 -> Palette(
-            Color.rgb(232, 93, 108),
-            Color.rgb(214, 112, 82),
-            Color.rgb(24, 15, 17),
-            Color.rgb(15, 9, 11),
-            Color.rgb(37, 23, 27),
-            Color.rgb(52, 32, 37),
-            Color.rgb(245, 232, 234),
-            Color.rgb(40, 6, 10)
+            Color.rgb(224, 112, 128), Color.rgb(196, 90, 108), Color.rgb(17, 19, 24), Color.rgb(13, 15, 19), Color.rgb(27, 30, 37), Color.rgb(36, 40, 49), Color.rgb(237, 239, 243), Color.rgb(9, 14, 20)
         )
         4 -> Palette(
-            Color.rgb(96, 180, 214),
-            Color.rgb(78, 134, 196),
-            Color.rgb(11, 22, 40),
-            Color.rgb(7, 14, 27),
-            Color.rgb(18, 34, 58),
-            Color.rgb(27, 48, 79),
-            Color.rgb(232, 240, 249),
-            Color.rgb(5, 25, 40)
+            Color.rgb(104, 164, 226), Color.rgb(76, 134, 198), Color.rgb(14, 23, 40), Color.rgb(10, 17, 31), Color.rgb(23, 35, 57), Color.rgb(32, 48, 76), Color.rgb(237, 239, 243), Color.rgb(9, 14, 20)
         )
         5 -> Palette(
-            Color.rgb(212, 175, 100),
-            Color.rgb(184, 143, 82),
-            Color.rgb(20, 19, 17),
-            Color.rgb(12, 12, 10),
-            Color.rgb(33, 31, 27),
-            Color.rgb(47, 44, 37),
-            Color.rgb(244, 239, 228),
-            Color.rgb(35, 26, 6)
+            Color.rgb(201, 169, 106), Color.rgb(172, 141, 82), Color.rgb(17, 19, 24), Color.rgb(13, 15, 19), Color.rgb(27, 30, 37), Color.rgb(36, 40, 49), Color.rgb(237, 239, 243), Color.rgb(9, 14, 20)
         )
         6 -> Palette(
-            Color.rgb(94, 200, 196),
-            Color.rgb(120, 158, 190),
-            Color.rgb(24, 31, 38),
-            Color.rgb(16, 21, 27),
-            Color.rgb(36, 45, 55),
-            Color.rgb(49, 61, 73),
-            Color.rgb(234, 241, 244),
-            Color.rgb(8, 32, 34)
+            Color.rgb(78, 176, 170), Color.rgb(59, 146, 142), Color.rgb(17, 19, 24), Color.rgb(13, 15, 19), Color.rgb(27, 30, 37), Color.rgb(36, 40, 49), Color.rgb(237, 239, 243), Color.rgb(9, 14, 20)
         )
         else -> Palette(
-            Color.rgb(52, 199, 137),
-            Color.rgb(38, 166, 154),
-            Color.rgb(12, 20, 18),
-            Color.rgb(7, 13, 12),
-            Color.rgb(20, 32, 29),
-            Color.rgb(30, 46, 42),
-            Color.rgb(230, 240, 236),
-            Color.rgb(5, 30, 20)
+            Color.rgb(62, 180, 137), Color.rgb(47, 150, 114), Color.rgb(17, 19, 24), Color.rgb(13, 15, 19), Color.rgb(27, 30, 37), Color.rgb(36, 40, 49), Color.rgb(237, 239, 243), Color.rgb(9, 14, 20)
         )
     }
 

@@ -86,6 +86,13 @@ class ScannerService : Service() {
     private var reader: ImageReader? = null
     private var lastScreenshot: Bitmap? = null
     private var chatPhoto: ((Bitmap) -> Unit)? = null
+    private val aiClient by lazy {
+        OkHttpClient.Builder()
+            .addInterceptor(AiRetry)
+            .connectTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(60, java.util.concurrent.TimeUnit.SECONDS)
+            .build()
+    }
     private var display: VirtualDisplay? = null
     private var bubble: BubbleView? = null
     private var bubbleParams: WindowManager.LayoutParams? = null
@@ -1036,7 +1043,7 @@ class ScannerService : Service() {
             LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER
-                setPadding(dp(10), dp(11), dp(10), dp(11))
+                setPadding(dp(8), 0, dp(8), 0)
                 isClickable = true; isFocusable = true
                 background = Ui.ripple(
                     Ui.alpha(pal.accent, 70),
@@ -1056,24 +1063,25 @@ class ScannerService : Service() {
                 })
             }
         val closeBtn = pillBtn(
-            IconView.Icon.CLOSE, "TUTUP", Ui.alpha(pal.text, 190),
-            Ui.alpha(pal.surface, 215), Ui.alpha(pal.text, 40)
+            IconView.Icon.CLOSE, "TUTUP", Ui.alpha(pal.text, 220),
+            pal.surfaceHi, Ui.alpha(pal.text, 30)
         ) { hideMenu() }
         val hideLogoBtn = pillBtn(
-            IconView.Icon.EYE_OFF, "SEMBUNYIKAN", pal.accent,
-            Ui.alpha(pal.accent, 26), Ui.alpha(pal.accent, 120)
+            IconView.Icon.EYE_OFF, "SEMBUNYI", Ui.alpha(pal.text, 220),
+            pal.surfaceHi, Ui.alpha(pal.text, 30)
         ) { setBubbleHidden(true) }
         val bottomRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        bottomRow.addView(closeBtn, LinearLayout.LayoutParams(0, -2, 0.85f))
-        bottomRow.addView(hideLogoBtn, LinearLayout.LayoutParams(0, -2, 1.15f).also { it.marginStart = dp(8) })
-        body.addView(bottomRow, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(10) })
+        bottomRow.addView(closeBtn, LinearLayout.LayoutParams(0, dp(44), 1f))
+        bottomRow.addView(hideLogoBtn, LinearLayout.LayoutParams(0, dp(44), 1f).also { it.marginStart = dp(10) })
+        body.addView(bottomRow, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(12); it.bottomMargin = dp(10) })
         content.addView(body)
 
         menuAnimItems.addAll(listOf(header, primary, pager, dotsRow, statusRow, bottomRow))
 
         // ── Panel ─────────────────────────────────────────────────────
         val rain = MatrixRainView(this).apply {
-            alpha = 0.07f
+            alpha = 0f
+            visibility = View.GONE
             frameDelay = 90L
             setColor(accent)
         }
@@ -1337,13 +1345,13 @@ class ScannerService : Service() {
             }
             if (!menuOpen) return@doOnNextLayout
             p.animate().alpha(1f).scaleX(1f).scaleY(1f).translationX(0f)
-                .setDuration(if (quick) 220L else 260L).setInterpolator(DecelerateInterpolator(2f)).withLayer().start()
+                .setDuration(if (quick) 120L else 170L).setInterpolator(DecelerateInterpolator(2f)).withLayer().start()
             if (quick) return@doOnNextLayout
             // Item naik satu per satu.
             menuAnimItems.forEachIndexed { i, v ->
                 v.translationY = dp(10).toFloat()
                 v.animate().alpha(1f).translationY(0f)
-                    .setStartDelay(40L + i * 45L).setDuration(300)
+                    .setStartDelay(i * 20L).setDuration(160)
                     .setInterpolator(DecelerateInterpolator(2f)).start()
             }
         }
@@ -1353,10 +1361,13 @@ class ScannerService : Service() {
     /** Tombol kembali: menu dan panel lama berganti halus (cross-fade). */
     private fun backToMenu(old: View) {
         showMenu(quick = true)
+        // Menu langsung solid; panel lama baru dilepas setelah menu sempat tergambar (tanpa cross-fade).
+        panel?.let { it.animate().cancel(); it.alpha = 1f; it.scaleX = 1f; it.scaleY = 1f; it.translationX = 0f }
         old.animate().cancel()
-        old.animate().alpha(0f).translationX(dp(28).toFloat()).setDuration(180)
-            .setInterpolator(DecelerateInterpolator()).withLayer()
-            .withEndAction { try { wm.removeView(old) } catch (_: Exception) {} }.start()
+        handler.postDelayed({
+            old.visibility = View.GONE
+            try { wm.removeView(old) } catch (_: Exception) {}
+        }, 90)
     }
 
     private fun hideMenu() {
@@ -1630,7 +1641,7 @@ class ScannerService : Service() {
         closeBtn.setOnClickListener {
             root.animate().alpha(0f).scaleX(0.82f).scaleY(0.82f).setDuration(180)
                 .setInterpolator(android.view.animation.AccelerateInterpolator(1.4f))
-                .withEndAction { try { wm.removeView(root) } catch (_: Exception) {} }.start()
+                .withEndAction { root.visibility = View.GONE; try { wm.removeView(root) } catch (_: Exception) {} }.start()
         }
     }
 
@@ -1777,6 +1788,7 @@ class ScannerService : Service() {
             target.animate().alpha(0f).translationY(dp(24).toFloat()).scaleX(0.94f).scaleY(0.94f)
                 .setDuration(200).setInterpolator(android.view.animation.AccelerateInterpolator(1.4f))
                 .withEndAction {
+                    target.visibility = View.GONE; target.visibility = View.GONE; dim.visibility = View.GONE
                     try { wm.removeView(target) } catch (_: Exception) {}
                     try { wm.removeView(dim) } catch (_: Exception) {}
                 }.start()
@@ -1981,7 +1993,7 @@ class ScannerService : Service() {
                 layoutParams = LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(8); it.bottomMargin = dp(bottomMargin) }
             }
 
-        val savedKey   = prefs.getString("groq_api_key", "") ?: ""
+        val savedKey   = SecureStore.get(prefs, "groq_api_key")
         val savedUrl   = (prefs.getString("api_url", providers[selectedProvider].url) ?: providers[selectedProvider].url).replace("gemini-2.0-flash", "gemini-3.8-flash")
         val savedModel = (prefs.getString("api_model", providers[selectedProvider].model) ?: providers[selectedProvider].model).replace("gemini-2.0-flash", "gemini-3.8-flash")
         val apiKeyInput  = makeEditText(savedKey, providers[selectedProvider].hint)
@@ -2279,6 +2291,7 @@ class ScannerService : Service() {
             menuStyle = selectedTheme
             val newApiKey = apiKeyInput.text.toString().trim()
             val selProv = providers[selectedProvider]
+            SecureStore.put(prefs, "groq_api_key", newApiKey)
             prefs.edit().putString("menu_title", menuTitle)
                 .putInt("bubble_opacity", bubbleOpacity)
                 .putInt("menu_style", menuStyle)
@@ -2286,7 +2299,6 @@ class ScannerService : Service() {
                 .putBoolean("haptic_enabled", newHapticEnabled)
                 .putBoolean("voice_enabled", newVoiceEnabled)
                 .putBoolean("screen_reader_enabled", newScreenReaderEnabled)
-                .putString("groq_api_key", newApiKey.ifBlank { "" })
                 .putString("api_url", apiUrlInput.text.toString().trim().ifBlank { selProv.url })
                 .putString("api_model", apiModelInput.text.toString().trim().ifBlank { selProv.model })
                 .putString("ai_provider", selProv.name)
@@ -2443,7 +2455,7 @@ class ScannerService : Service() {
                 .alpha(0f).scaleX(0.78f).scaleY(0.78f)
                 .setDuration(160)
                 .setInterpolator(android.view.animation.AccelerateInterpolator(1.4f))
-                .withEndAction { try { wm.removeView(root) } catch (_: Exception) {} }
+                .withEndAction { root.visibility = View.GONE; try { wm.removeView(root) } catch (_: Exception) {} }
                 .start()
         }
     }
@@ -2532,7 +2544,7 @@ class ScannerService : Service() {
                 if (notDetectedOverlay !== root) return
                 notDetectedOverlay = null
                 root.animate().alpha(0f).setDuration(160)
-                    .withEndAction { try { wm.removeView(root) } catch (_: Exception) {} }.start()
+                    .withEndAction { root.visibility = View.GONE; try { wm.removeView(root) } catch (_: Exception) {} }.start()
             }
             okBtn.setOnClickListener { it.haptic(); dismiss() }
 
@@ -3086,7 +3098,7 @@ class ScannerService : Service() {
             container.animate().alpha(0f).scaleX(0.88f).scaleY(0.88f).setDuration(160)
                 .setInterpolator(android.view.animation.AccelerateInterpolator(1.4f))
                 .withEndAction {
-                    try { wm.removeView(container) } catch (_: Exception) {}
+                    container.visibility = View.GONE; try { wm.removeView(container) } catch (_: Exception) {}
                     if (resultOverlay === container) resultOverlay = null
                 }.start()
         })
@@ -3192,7 +3204,7 @@ class ScannerService : Service() {
             card.animate().alpha(0f).scaleX(0.9f).scaleY(0.9f).setDuration(150)
                 .setInterpolator(android.view.animation.AccelerateInterpolator(1.4f))
                 .withEndAction {
-                    try { wm.removeView(card) } catch (_: Exception) {}
+                    card.visibility = View.GONE; try { wm.removeView(card) } catch (_: Exception) {}
                     openOverlays.remove(card)
                     then?.invoke()
                 }.start()
@@ -3580,7 +3592,7 @@ class ScannerService : Service() {
         root.animate().alpha(0f).scaleX(0.88f).scaleY(0.88f).setDuration(170)
             .setInterpolator(android.view.animation.AccelerateInterpolator(1.4f))
             .withEndAction {
-                try { wm.removeView(root) } catch (_: Exception) {}
+                root.visibility = View.GONE; try { wm.removeView(root) } catch (_: Exception) {}
                 motifPanelRoot = null
                 andThen?.invoke()
             }.start()
@@ -4418,7 +4430,7 @@ class ScannerService : Service() {
                    else WindowManager.LayoutParams.TYPE_PHONE
 
         val history = mutableListOf<JSONObject>()
-        val API_KEY   = prefs.getString("groq_api_key", "")?.ifBlank { "" } ?: ""
+        val API_KEY   = SecureStore.get(prefs, "groq_api_key")
         val API_URL   = (prefs.getString("api_url", "https://api.groq.com/openai/v1/chat/completions") ?: "https://api.groq.com/openai/v1/chat/completions").replace("gemini-2.0-flash", "gemini-3.8-flash")
         val API_MODEL = (prefs.getString("api_model", "openai/gpt-oss-20b") ?: "openai/gpt-oss-20b").replace("gemini-2.0-flash", "gemini-3.8-flash")
         val AUTH_TYPE = prefs.getString("ai_auth_type", "bearer") ?: "bearer"
@@ -4696,11 +4708,7 @@ class ScannerService : Service() {
                         addBubble("⚠ API Key belum diisi.\n\nBuka Pengaturan → pilih provider → isi API Key → SIMPAN.", isUser = false)
                         return@launch
                     }
-                    val client = OkHttpClient.Builder()
-                        .addInterceptor(AiRetry)
-                        .connectTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
-                        .readTimeout(60, java.util.concurrent.TimeUnit.SECONDS)
-                        .build()
+                    val client = aiClient
 
                     val effectiveAuth = when {
                         AUTH_TYPE == "gemini" -> "gemini"
@@ -4951,7 +4959,7 @@ class ScannerService : Service() {
                 .setDuration(180)
                 .setInterpolator(android.view.animation.AccelerateInterpolator(1.5f))
                 .withEndAction {
-                    try { wm.removeView(root) } catch (_: Exception) {}
+                    root.visibility = View.GONE; try { wm.removeView(root) } catch (_: Exception) {}
                     andThen?.invoke()
                 }.start()
         }
@@ -4996,7 +5004,7 @@ class ScannerService : Service() {
                    else WindowManager.LayoutParams.TYPE_PHONE
         val dm = resources.displayMetrics
 
-        val API_KEY   = prefs.getString("groq_api_key", "")?.ifBlank { "" } ?: ""
+        val API_KEY   = SecureStore.get(prefs, "groq_api_key")
         val API_URL   = (prefs.getString("api_url", "https://api.groq.com/openai/v1/chat/completions") ?: "https://api.groq.com/openai/v1/chat/completions").replace("gemini-2.0-flash", "gemini-3.8-flash")
         val API_MODEL = (prefs.getString("api_model", "openai/gpt-oss-20b") ?: "openai/gpt-oss-20b").replace("gemini-2.0-flash", "gemini-3.8-flash")
         val AUTH_TYPE = prefs.getString("ai_auth_type", "bearer") ?: "bearer"
@@ -5277,11 +5285,7 @@ Instruksi:
 
             scope.launch(Dispatchers.IO) {
                 try {
-                    val client = OkHttpClient.Builder()
-                        .addInterceptor(AiRetry)
-                        .connectTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
-                        .readTimeout(60, java.util.concurrent.TimeUnit.SECONDS)
-                        .build()
+                    val client = aiClient
 
                     val effectiveAuth = when {
                         AUTH_TYPE == "gemini" || API_URL.contains("generativelanguage.googleapis.com") -> "gemini"
@@ -5492,7 +5496,7 @@ Instruksi:
             it.haptic()
             root.animate().alpha(0f).scaleX(0.88f).scaleY(0.88f).setDuration(180)
                 .setInterpolator(android.view.animation.AccelerateInterpolator(1.4f))
-                .withEndAction { try { wm.removeView(root) } catch (_: Exception) {} }.start()
+                .withEndAction { root.visibility = View.GONE; try { wm.removeView(root) } catch (_: Exception) {} }.start()
         }
 
         // Pop-in animasi
@@ -5889,7 +5893,7 @@ Instruksi:
             root.animate().alpha(0f).scaleX(0.88f).scaleY(0.88f).setDuration(180)
                 .setInterpolator(android.view.animation.AccelerateInterpolator(1.4f))
                 .withEndAction {
-                    try { wm.removeView(root) } catch (_: Exception) {}
+                    root.visibility = View.GONE; try { wm.removeView(root) } catch (_: Exception) {}
                     andThen?.invoke()
                 }.start()
         }
