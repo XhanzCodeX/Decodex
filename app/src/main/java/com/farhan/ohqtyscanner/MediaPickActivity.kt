@@ -41,6 +41,14 @@ class MediaPickActivity : Activity() {
         }
     }
 
+    override fun onDestroy() {
+        super.onDestroy()
+        if (isFinishing) {
+            ScannerService.pickerClosed?.invoke()
+            ScannerService.pickerClosed = null
+        }
+    }
+
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         cameraUri?.let { outState.putString("cameraUri", it.toString()) }

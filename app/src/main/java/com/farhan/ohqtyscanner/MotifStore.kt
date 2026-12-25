@@ -321,6 +321,7 @@ object MotifStore {
                     val photoUrl = o.getString("photo_url")
                     val localFile = File(photosDir(ctx), "$id.jpg")
                     try {
+                        localFile.delete() // sisa unduhan lama yang terputus jangan dipakai
                         val imgReq = Request.Builder().url(photoUrl).build()
                         http.newCall(imgReq).execute().use { imgResp ->
                             if (!imgResp.isSuccessful) return@use
@@ -344,7 +345,7 @@ object MotifStore {
                         )
                         existingIds.add(id)
                         added++
-                    } catch (_: Exception) { /* satu motif gagal, lanjut yang lain */ }
+                    } catch (_: Exception) { localFile.delete() /* satu motif gagal, lanjut yang lain */ }
                 }
                 if (added > 0) synchronized(lock) {
                     val current = loadAll(ctx)

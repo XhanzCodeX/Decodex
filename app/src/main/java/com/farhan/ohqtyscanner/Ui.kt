@@ -53,31 +53,79 @@ object Ui {
         )
     }
 
-    /** style: 0 Matrix Hijau, 1 Cyber Biru, 2 Gelap Minimal, 3 Neon Merah (sama seperti Pengaturan). */
+    /** Urutan = nilai "menu_style" di pengaturan. */
+    val themeNames = listOf("Emerald", "Sapphire", "Graphite", "Crimson", "Navy Korporat", "Graphite Emas", "Slate Teal")
+
     fun palette(style: Int): Palette = when (style) {
         1 -> Palette(
-            accent = Color.rgb(65, 190, 255), accent2 = Color.rgb(110, 120, 255),
-            bg = Color.rgb(5, 14, 27), bgDeep = Color.rgb(2, 8, 16),
-            surface = Color.rgb(10, 25, 43), surfaceHi = Color.rgb(15, 37, 62),
-            text = Color.rgb(222, 239, 255), onAccent = Color.rgb(2, 14, 28)
+            Color.rgb(91, 156, 246),
+            Color.rgb(116, 130, 232),
+            Color.rgb(13, 18, 28),
+            Color.rgb(8, 11, 19),
+            Color.rgb(22, 30, 45),
+            Color.rgb(32, 43, 63),
+            Color.rgb(231, 237, 247),
+            Color.rgb(6, 18, 40)
         )
         2 -> Palette(
-            accent = Color.rgb(214, 214, 224), accent2 = Color.rgb(150, 150, 168),
-            bg = Color.rgb(16, 16, 20), bgDeep = Color.rgb(9, 9, 12),
-            surface = Color.rgb(26, 26, 32), surfaceHi = Color.rgb(37, 37, 45),
-            text = Color.rgb(242, 242, 247), onAccent = Color.rgb(14, 14, 18)
+            Color.rgb(203, 208, 218),
+            Color.rgb(148, 156, 171),
+            Color.rgb(19, 20, 23),
+            Color.rgb(12, 13, 15),
+            Color.rgb(30, 32, 36),
+            Color.rgb(43, 45, 51),
+            Color.rgb(238, 239, 242),
+            Color.rgb(18, 19, 22)
         )
         3 -> Palette(
-            accent = Color.rgb(255, 60, 84), accent2 = Color.rgb(255, 120, 64),
-            bg = Color.rgb(23, 5, 8), bgDeep = Color.rgb(13, 3, 5),
-            surface = Color.rgb(40, 11, 15), surfaceHi = Color.rgb(58, 15, 21),
-            text = Color.rgb(255, 228, 230), onAccent = Color.rgb(255, 255, 255)
+            Color.rgb(232, 93, 108),
+            Color.rgb(214, 112, 82),
+            Color.rgb(24, 15, 17),
+            Color.rgb(15, 9, 11),
+            Color.rgb(37, 23, 27),
+            Color.rgb(52, 32, 37),
+            Color.rgb(245, 232, 234),
+            Color.rgb(40, 6, 10)
+        )
+        4 -> Palette(
+            Color.rgb(96, 180, 214),
+            Color.rgb(78, 134, 196),
+            Color.rgb(11, 22, 40),
+            Color.rgb(7, 14, 27),
+            Color.rgb(18, 34, 58),
+            Color.rgb(27, 48, 79),
+            Color.rgb(232, 240, 249),
+            Color.rgb(5, 25, 40)
+        )
+        5 -> Palette(
+            Color.rgb(212, 175, 100),
+            Color.rgb(184, 143, 82),
+            Color.rgb(20, 19, 17),
+            Color.rgb(12, 12, 10),
+            Color.rgb(33, 31, 27),
+            Color.rgb(47, 44, 37),
+            Color.rgb(244, 239, 228),
+            Color.rgb(35, 26, 6)
+        )
+        6 -> Palette(
+            Color.rgb(94, 200, 196),
+            Color.rgb(120, 158, 190),
+            Color.rgb(24, 31, 38),
+            Color.rgb(16, 21, 27),
+            Color.rgb(36, 45, 55),
+            Color.rgb(49, 61, 73),
+            Color.rgb(234, 241, 244),
+            Color.rgb(8, 32, 34)
         )
         else -> Palette(
-            accent = Color.rgb(0, 232, 122), accent2 = Color.rgb(0, 196, 176),
-            bg = Color.rgb(5, 13, 9), bgDeep = Color.rgb(2, 8, 5),
-            surface = Color.rgb(11, 26, 18), surfaceHi = Color.rgb(17, 38, 27),
-            text = Color.rgb(216, 247, 230), onAccent = Color.rgb(1, 24, 12)
+            Color.rgb(52, 199, 137),
+            Color.rgb(38, 166, 154),
+            Color.rgb(12, 20, 18),
+            Color.rgb(7, 13, 12),
+            Color.rgb(20, 32, 29),
+            Color.rgb(30, 46, 42),
+            Color.rgb(230, 240, 236),
+            Color.rgb(5, 30, 20)
         )
     }
 

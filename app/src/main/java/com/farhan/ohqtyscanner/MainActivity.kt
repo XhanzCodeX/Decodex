@@ -56,7 +56,7 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        style = prefs.getInt("menu_style", 0).coerceIn(0, 3)
+        style = prefs.getInt("menu_style", 0).coerceIn(0, Ui.themeNames.lastIndex)
         p = Ui.palette(style)
 
         // Edge-to-edge: konten tampil di bawah status/navigation bar, padding disesuaikan lewat insets.
@@ -154,7 +154,7 @@ class MainActivity : Activity() {
         super.onResume()
         renderGate()
         UpdateGate.refresh(this) { renderGate() }
-        val saved = prefs.getInt("menu_style", 0).coerceIn(0, 3)
+        val saved = prefs.getInt("menu_style", 0).coerceIn(0, Ui.themeNames.lastIndex)
         if (saved != style) { recreate(); return }   // tema diganti dari Pengaturan
         loops.forEach { it.resume() }
         if (ContextCompat.checkSelfPermission(this, android.Manifest.permission.RECORD_AUDIO)

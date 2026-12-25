@@ -9,6 +9,7 @@ import android.view.View
 class CropView(context: Context, private val bitmap: Bitmap, private val maxHeightPx: Int) : View(context) {
     /** Jarak awal kotak dari tepi foto (bagian dari lebar/tinggi). */
     var insetX = 0.2f
+    var accent = Color.rgb(0, 232, 122)
     var insetY = 0.35f
     /** Kotak awal dalam koordinat foto; null = pakai insetX/insetY. */
     var initial: Rect? = null
@@ -44,7 +45,7 @@ class CropView(context: Context, private val bitmap: Bitmap, private val maxHeig
         canvas.drawBitmap(bitmap, null, image, paint)
         paint.style = Paint.Style.STROKE
         paint.strokeWidth = 2 * d
-        paint.color = Color.rgb(0, 232, 122)
+        paint.color = accent
         canvas.drawRect(box, paint)
         paint.style = Paint.Style.FILL
         for (x in listOf(box.left, box.right)) for (y in listOf(box.top, box.bottom)) {

@@ -85,6 +85,7 @@ class ScannerService : Service() {
     private var projectionCallback: MediaProjection.Callback? = null
     private var reader: ImageReader? = null
     private var lastScreenshot: Bitmap? = null
+    private var chatPhoto: ((Bitmap) -> Unit)? = null
     private var display: VirtualDisplay? = null
     private var bubble: BubbleView? = null
     private var bubbleParams: WindowManager.LayoutParams? = null
@@ -123,6 +124,7 @@ class ScannerService : Service() {
         @Volatile var captureActive = false
         /** Aksi notifikasi untuk menyembunyikan / menampilkan logo floating. */
         const val ACTION_TOGGLE_BUBBLE = "com.farhan.ohqtyscanner.TOGGLE_BUBBLE"
+        @Volatile var pickerClosed: (() -> Unit)? = null
         const val ACTION_MEDIA_PICKED = "com.farhan.ohqtyscanner.MEDIA_PICKED"
     }
 
@@ -133,7 +135,7 @@ class ScannerService : Service() {
         UpdateGate.refresh(this)
         menuTitle = prefs.getString("menu_title", "SCANER AI") ?: "SCANER AI"
         bubbleOpacity = prefs.getInt("bubble_opacity", 100).coerceIn(20, 100)
-        menuStyle = prefs.getInt("menu_style", 0).coerceIn(0, 3)
+        menuStyle = prefs.getInt("menu_style", 0).coerceIn(0, Ui.themeNames.lastIndex)
         menuX = prefs.getInt("menu_x", -1)
         menuY = prefs.getInt("menu_y", -1)
         menuScale = prefs.getFloat("menu_scale", 1f).coerceIn(FloatingPanel.MIN_SCALE, FloatingPanel.MAX_SCALE)
@@ -534,6 +536,31 @@ class ScannerService : Service() {
         }
     }
 
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        handler.postDelayed({ resizeCapture() }, 200)
+    }
+
+    /** Layar diputar: ukuran capture ikut diganti, supaya gambar dan kotak pilihan tidak meleset. */
+    private fun resizeCapture() {
+        val d = display ?: return
+        val old = reader ?: return
+        val dm = resources.displayMetrics
+        if (old.width == dm.widthPixels && old.height == dm.heightPixels) return
+        val fresh = ImageReader.newInstance(dm.widthPixels, dm.heightPixels, PixelFormat.RGBA_8888, 3)
+        try {
+            d.setSurface(null)
+            d.resize(dm.widthPixels, dm.heightPixels, dm.densityDpi)
+            d.setSurface(fresh.surface)
+            reader = fresh
+            // Ditutup belakangan: bisa jadi masih ada frame lama yang sedang dibaca.
+            handler.postDelayed({ try { old.close() } catch (_: Exception) {} }, 3000)
+        } catch (_: Exception) {
+            try { d.setSurface(old.surface) } catch (_: Exception) {}
+            fresh.close()
+        }
+    }
+
     /** Lepas VirtualDisplay/ImageReader/projection tanpa menyentuh bubble & menu. */
     private fun teardownCapture(stopProjection: Boolean = true) {
         captureActive = false
@@ -585,7 +612,7 @@ class ScannerService : Service() {
                 layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
         }
         val root = android.widget.FrameLayout(this)
-        root.addView(RegionSelectView(this, neon, "Seret untuk pilih bagian yang mau di-scan") { rect ->
+        root.addView(RegionSelectView(this, currentPal().accent, "Seret untuk pilih bagian yang mau di-scan") { rect ->
             val origin = IntArray(2)
             root.getLocationOnScreen(origin)
             rect.offset(origin[0], origin[1])
@@ -599,13 +626,13 @@ class ScannerService : Service() {
             setTextColor(if (filled) Color.rgb(4, 24, 14) else Color.WHITE)
             typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
             setPadding(0, dp(13), 0, dp(13))
-            background = Ui.rect(if (filled) neon else Color.argb(30, 255, 255, 255), dp(14).toFloat())
+            background = Ui.rect(if (filled) currentPal().accent else Color.argb(30, 255, 255, 255), dp(14).toFloat())
             setOnClickListener { action() }
         }
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(dp(10), dp(10), dp(10), dp(10))
-            background = Ui.rect(Color.argb(240, 6, 18, 12), dp(20).toFloat(), Ui.alpha(neon, 90), dp(1))
+            background = Ui.rect(Ui.alpha(currentPal().surface, 240), dp(20).toFloat(), Ui.alpha(currentPal().accent, 90), dp(1))
         }
         bar.addView(button("Batal", false) { endRegionSelect(); onCancel() }, LinearLayout.LayoutParams(0, -2, 1f))
         bar.addView(button("Scan Semua", true) {
@@ -681,7 +708,6 @@ class ScannerService : Service() {
         val bmp = grabFreshBitmap()
         if (bmp != null) {
             try {
-                lastScreenshot?.recycle()
                 lastScreenshot = bmp.copy(Bitmap.Config.ARGB_8888, false)
                 val dm = resources.displayMetrics
                 val real = realScreen()
@@ -1047,7 +1073,7 @@ class ScannerService : Service() {
 
         // ── Panel ─────────────────────────────────────────────────────
         val rain = MatrixRainView(this).apply {
-            alpha = 0.16f
+            alpha = 0.07f
             frameDelay = 90L
             setColor(accent)
         }
@@ -1059,8 +1085,8 @@ class ScannerService : Service() {
         ) { s, done -> onPanelScaled(s, done) }
         newPanel.background = Ui.grad(
             intArrayOf(
-                Ui.alpha(Ui.mix(pal.bg, pal.surfaceHi, 0.55f), 244),
-                Ui.alpha(pal.bgDeep, 246)
+                Ui.mix(pal.bg, pal.surfaceHi, 0.55f),
+                pal.bgDeep
             ),
             GradientDrawable.Orientation.TOP_BOTTOM, 0f
         )
@@ -1786,7 +1812,7 @@ class ScannerService : Service() {
             letterSpacing = .06f
         })
         hCol.addView(TextView(this).apply {
-            text = "SCANER AI CONFIG"; textSize = 9.5f
+            text = "SCANNER AI CONFIG"; textSize = 9.5f
             setTextColor(Ui.alpha(accent, 175)); letterSpacing = .20f
             setPadding(0, dp(3), 0, 0)
         })
@@ -2064,10 +2090,8 @@ class ScannerService : Service() {
 
         // ── Tema ──────────────────────────────────────────────────────
         body.addView(settingLabel("TEMA WARNA", accent, pal))
-        val themeNames  = listOf("Matrix Hijau", "Cyber Biru", "Gelap Minimal", "Neon Merah")
-        val themeAccents = listOf(
-            Color.rgb(0,232,122), Color.rgb(65,190,255), Color.rgb(214,214,224), Color.rgb(255,60,84)
-        )
+        val themeNames = Ui.themeNames
+        val themeAccents = themeNames.indices.map { Ui.palette(it).accent }
         var selectedTheme = menuStyle
 
         // 2×2 grid
@@ -2116,7 +2140,7 @@ class ScannerService : Service() {
         // FIX: hapus render awal tanpa click handler, langsung pakai rebuildThemeGrid
         fun rebuildThemeGrid() {
             themeGrid.removeAllViews()
-            for (i in 0..3) {
+            for (i in themeNames.indices) {
                 val ci = i
                 val c = buildThemeCard(i)
                 c.setOnClickListener { v ->
@@ -2686,7 +2710,6 @@ class ScannerService : Service() {
             }
         }
         // Simpan screenshot terakhir untuk fitur chat foto
-        lastScreenshot?.recycle()
         lastScreenshot = bitmap.copy(Bitmap.Config.ARGB_8888, false)
 
         val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
@@ -2705,7 +2728,6 @@ class ScannerService : Service() {
             .replace(Regex("(?i)\\b0wn[rn]\\b"), "Ownr")
             .replace(Regex("(?i)\\bl[t1]em\\b"), "Item")
             .replace(Regex("(?i)\\bl[o0]c\\b"), "Loc")
-            .replace(Regex("([0-9]+)[,.]([0-9]{3})[,.]([0-9]+)"), "$1.$3")
             .replace(Regex("\\b[Ss]([0-9])\\b"), "5$1")
             .replace(Regex("\\b[lI]([0-9])\\b"), "1$1")
     }
@@ -2727,8 +2749,13 @@ class ScannerService : Service() {
     private fun containsQtyLabel(text: String) =
         Regex("(?i)OH\\s*Q(?:ty|t[yv])").containsMatchIn(text)
 
+    /** Buang pemisah ribuan: 1,234.5 -> 1234.5 dan 1.234,5 -> 1234.5 */
+    private fun plainNumbers(text: String): String = text
+        .replace(Regex("\\b\\d{1,3}(,\\d{3})+\\.\\d+")) { it.value.replace(",", "") }
+        .replace(Regex("\\b\\d{1,3}(\\.\\d{3})+,\\d+")) { it.value.replace(".", "").replace(',', '.') }
+
     private fun parseQty(text: String): Int {
-        val normalized = text.replace('\r', '\n')
+        val normalized = plainNumbers(text).replace('\r', '\n')
             .replace(Regex("[\\t ]+"), " ")
             .replace(Regex("\\n{2,}"), "\n")
             .trim()
@@ -2961,7 +2988,7 @@ class ScannerService : Service() {
             row.addView(TextView(this).apply {
                 text = itemName
                 textSize = 12f
-                setTextColor(Color.rgb(180, 220, 194))
+                setTextColor(Ui.alpha(currentPal().text, 210))
                 typeface = android.graphics.Typeface.create("monospace", android.graphics.Typeface.NORMAL)
                 layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
             })
@@ -3710,6 +3737,7 @@ class ScannerService : Service() {
                     when (purpose) {
                         "motif_add" -> pickMotifArea(bmp) { promptMotifName(it) }
                         "motif_match" -> pickMotifArea(bmp) { showMotifMatchResult(it) }
+                        "chat" -> chatPhoto?.invoke(bmp)
                     }
                 }
             } catch (e: OutOfMemoryError) {
@@ -3723,6 +3751,7 @@ class ScannerService : Service() {
     /** Minta pengguna menandai bagian motifnya, supaya tangan & latar tidak ikut dibandingkan. */
     private fun pickMotifArea(bmp: android.graphics.Bitmap, onPicked: (android.graphics.Bitmap) -> Unit) {
         val view = CropView(this, bmp, (resources.displayMetrics.heightPixels * 0.5).toInt())
+        view.accent = currentPal().accent
         themedDialogWindow(
             title = "Pilih Area Motif",
             icon = IconView.Icon.LAYERS,
@@ -4107,6 +4136,7 @@ class ScannerService : Service() {
     private fun cropSoal(panel: View, shot: android.graphics.Bitmap, start: android.graphics.Rect?,
                          done: (android.graphics.Bitmap?, android.graphics.Bitmap?, android.graphics.Rect?) -> Unit) {
         val crop = CropView(this, shot, (resources.displayMetrics.heightPixels * 0.6).toInt())
+        crop.accent = currentPal().accent
         crop.insetX = 0.06f
         crop.insetY = 0.2f
         crop.initial = start
@@ -4150,8 +4180,26 @@ class ScannerService : Service() {
             setPadding(dp(32), dp(14), dp(32), dp(14))
             setOnClickListener {
                 if (zoom.bitmap === bmp) {
-                    zoom.bitmap = sharp ?: ZoomView.sharpen(bmp).also { s -> sharp = s }
-                    text = "ASLI"
+                    val ready = sharp
+                    if (ready != null) {
+                        zoom.bitmap = ready
+                        text = "ASLI"
+                    } else {
+                        // Diproses di latar belakang supaya layar tidak macet.
+                        text = "MEMPROSES..."
+                        isEnabled = false
+                        scope.launch(Dispatchers.IO) {
+                            val result = try { ZoomView.sharpen(bmp) } catch (_: Throwable) { null }
+                            handler.post {
+                                isEnabled = true
+                                if (result != null) {
+                                    sharp = result
+                                    zoom.bitmap = result
+                                    text = "ASLI"
+                                } else text = "PERTAJAM"
+                            }
+                        }
+                    }
                 } else {
                     zoom.bitmap = bmp
                     text = "PERTAJAM"
@@ -4800,17 +4848,32 @@ class ScannerService : Service() {
                 icon = IconView.Icon.CAPTURE,
                 options = listOf(
                     "📷  Kamera" to {
-                        val intent = android.content.Intent(android.provider.MediaStore.ACTION_IMAGE_CAPTURE)
-                        intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-                        startActivity(intent)
-                        addBubble("ℹ Foto dari kamera tidak bisa langsung dikirim. Gunakan galeri setelah ambil foto.", isUser = false)
+                        val win = photoBtn.rootView
+                        chatPhoto = { bmp ->
+                            val out = java.io.ByteArrayOutputStream()
+                            bmp.compress(Bitmap.CompressFormat.JPEG, 85, out)
+                            pendingImageBase64 = android.util.Base64.encodeToString(out.toByteArray(), android.util.Base64.NO_WRAP)
+                            pendingImageMime = "image/jpeg"
+                            addBubble("📎 Foto siap. Tulis pertanyaan lalu kirim.", isUser = false)
+                        }
+                        // Panel disembunyikan supaya tidak menutupi kamera/galeri.
+                        pickerClosed = { handler.post { win.visibility = View.VISIBLE } }
+                        win.visibility = View.GONE
+                        launchMediaPick("camera", "chat")
                     },
                     "🖼️  Galeri" to {
-                        val intent = android.content.Intent(android.content.Intent.ACTION_PICK,
-                            android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI)
-                        intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-                        startActivity(intent)
-                        addBubble("ℹ Pilih foto dari galeri tidak bisa langsung dari floating window. Gunakan fitur screenshot.", isUser = false)
+                        val win = photoBtn.rootView
+                        chatPhoto = { bmp ->
+                            val out = java.io.ByteArrayOutputStream()
+                            bmp.compress(Bitmap.CompressFormat.JPEG, 85, out)
+                            pendingImageBase64 = android.util.Base64.encodeToString(out.toByteArray(), android.util.Base64.NO_WRAP)
+                            pendingImageMime = "image/jpeg"
+                            addBubble("📎 Foto siap. Tulis pertanyaan lalu kirim.", isUser = false)
+                        }
+                        // Panel disembunyikan supaya tidak menutupi kamera/galeri.
+                        pickerClosed = { handler.post { win.visibility = View.VISIBLE } }
+                        win.visibility = View.GONE
+                        launchMediaPick("gallery", "chat")
                     },
                     "📸  Screenshot Layar" to {
                         handler.postDelayed({
@@ -5346,7 +5409,6 @@ Instruksi:
 
                             if (freshBmp != null) {
                                 // Update lastScreenshot dengan yang terbaru
-                                lastScreenshot?.recycle()
                                 lastScreenshot = freshBmp.copy(Bitmap.Config.ARGB_8888, false)
                                 val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
                                 try {
