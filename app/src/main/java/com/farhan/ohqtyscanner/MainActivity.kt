@@ -227,54 +227,12 @@ class MainActivity : Activity() {
     // ── Hero ──────────────────────────────────────────────────────────
     private fun buildHero(): View {
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-
-        val tile = FrameLayout(this).apply {
-            background = Ui.grad(
-                intArrayOf(Ui.alpha(p.accent, 78), Ui.alpha(p.accent2, 22)),
-                GradientDrawable.Orientation.TL_BR, dp(18).toFloat(), Ui.alpha(p.accent, 130), dp(1)
-            )
-        }
-        val hex = IconView(this, IconView.Icon.HEX, p.accent, 1.8f)
-        tile.addView(hex, FrameLayout.LayoutParams(dp(30), dp(30), Gravity.CENTER))
-        loops += hex.loopAnimator(9000L, reverse = false) { hex.rotation = it * 360f }
-        loops += tile.loopAnimator(2400L) {
-            val s = 1f + 0.035f * it
-            tile.scaleX = s; tile.scaleY = s
-        }
-        row.addView(tile, LinearLayout.LayoutParams(dp(60), dp(60)))
-
-        val titleCol = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, -2, 1f).also { it.marginStart = dp(16) }
-        }
-        val title = GlitchTextView(this).apply {
-            text = "SCANER AI"
-            textSize = 27f
-            setTextColor(p.text)
-            typeface = Typeface.create("sans-serif", Typeface.BOLD)
-            letterSpacing = 0.05f
-            setSingleLine(true)
-            doOnLayout { v ->
-                (v as TextView).paint.shader = LinearGradient(
-                    0f, 0f, v.width.toFloat(), 0f, p.text, p.accent, Shader.TileMode.CLAMP
-                )
-                v.invalidate()
-            }
-        }
-        titleCol.addView(title)
-        titleCol.addView(TextView(this).apply {
-            text = "ITEM QTY SCANNER"
-            textSize = 10f
-            setTextColor(Ui.alpha(p.accent, 190))
-            letterSpacing = 0.26f
-            setPadding(0, dp(4), 0, 0)
-        })
-        row.addView(titleCol)
-        col.addView(row)
+        col.addView(android.widget.ImageView(this).apply {
+            setImageBitmap(Logo.themed(resources, p.accent))
+            adjustViewBounds = true
+            scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
+            contentDescription = "DECODEX"
+        }, LinearLayout.LayoutParams(-1, -2))
 
         col.addView(TextView(this).apply {
             text = "V3.5  ·  MATRIX EDITION"

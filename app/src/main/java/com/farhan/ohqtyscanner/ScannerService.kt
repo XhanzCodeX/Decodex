@@ -849,7 +849,7 @@ class ScannerService : Service() {
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(14), dp(14), dp(10), dp(12))
+            setPadding(dp(8), dp(8), dp(8), dp(4))
             setOnTouchListener(panelDragListener())
         }
         val brandCol = LinearLayout(this).apply {
@@ -857,21 +857,12 @@ class ScannerService : Service() {
             gravity = Gravity.CENTER_HORIZONTAL
         }
         brandCol.addView(android.widget.ImageView(this).apply {
-            setImageBitmap(themedLogo(accent))
+            setImageBitmap(Logo.themed(resources, accent))
             adjustViewBounds = true
             scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
             contentDescription = "DECODEX"
         }, LinearLayout.LayoutParams(-1, -2))
-        brandCol.addView(TextView(this).apply {
-            text = "ITEM QTY SCANNER"; textSize = 9f
-            setTextColor(Ui.alpha(accent, 200))
-            letterSpacing = .3f
-            gravity = Gravity.CENTER
-            setPadding(0, dp(2), 0, 0)
-        }, LinearLayout.LayoutParams(-1, -2))
         header.addView(brandCol, LinearLayout.LayoutParams(0, -2, 1f))
-        header.addView(IconView(this, IconView.Icon.GRIP, Ui.alpha(pal.text, 95)),
-            LinearLayout.LayoutParams(dp(22), dp(28)))
         content.addView(header)
 
         content.addView(View(this).apply {
@@ -1106,30 +1097,6 @@ class ScannerService : Service() {
     }
 
     /** Tombol utama (CTA) berwarna gradien penuh. */
-    private var logoCache: Pair<Int, Bitmap>? = null
-
-    /** Logo DECODEX: bagian hijaunya diganti mengikuti warna tema, huruf peraknya tetap. */
-    private fun themedLogo(accent: Int): Bitmap {
-        logoCache?.let { if (it.first == accent) return it.second }
-        val opts = android.graphics.BitmapFactory.Options().apply { inMutable = true; inScaled = false }
-        val bmp = android.graphics.BitmapFactory.decodeResource(resources, R.drawable.logo_decodex, opts)
-        val target = FloatArray(3).also { Color.colorToHSV(accent, it) }
-        val px = IntArray(bmp.width * bmp.height)
-        bmp.getPixels(px, 0, bmp.width, 0, 0, bmp.width, bmp.height)
-        val hsv = FloatArray(3)
-        for (i in px.indices) {
-            Color.colorToHSV(px[i], hsv)
-            if (hsv[0] in 70f..170f && hsv[1] > 0.35f) {
-                hsv[0] = target[0]
-                hsv[1] *= target[1]
-                px[i] = Color.HSVToColor(Color.alpha(px[i]), hsv)
-            }
-        }
-        bmp.setPixels(px, 0, bmp.width, 0, 0, bmp.width, bmp.height)
-        logoCache = accent to bmp
-        return bmp
-    }
-
     private fun primaryButton(title: String, subtitle: String, pal: Ui.Palette, action: () -> Unit): View =
         LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1884,22 +1851,6 @@ class ScannerService : Service() {
         }
         card.addView(scroll, LinearLayout.LayoutParams(-1, -2))
 
-        // ── Nama menu ─────────────────────────────────────────────────
-        body.addView(settingLabel("NAMA MENU", accent, pal))
-        val titleInput = EditText(ContextThemeWrapper(this, android.R.style.Theme_DeviceDefault)).apply {
-            setText(menuTitle); hint = "Nama menu"; setSingleLine(true)
-            textSize = 15f; setTextColor(pal.text)
-            setHintTextColor(Ui.alpha(pal.text, 60))
-            typeface = android.graphics.Typeface.create("sans-serif", android.graphics.Typeface.NORMAL)
-            setPadding(dp(14), dp(13), dp(14), dp(13))
-            background = Ui.grad(
-                intArrayOf(Ui.alpha(pal.surfaceHi, 220), Ui.alpha(pal.surface, 210)),
-                GradientDrawable.Orientation.TOP_BOTTOM, dp(14).toFloat(), Ui.alpha(accent, 65), dp(1)
-            )
-            layoutParams = LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(10); it.bottomMargin = dp(22) }
-        }
-        body.addView(titleInput)
-
         // ── AI PROVIDER SELECTOR ───────────────────────────────────────
         // Data class provider
         data class AiProvider(val name: String, val icon: String, val url: String, val model: String, val authType: String, val hint: String)
@@ -2301,7 +2252,6 @@ class ScannerService : Service() {
         btnBatal.setOnClickListener { it.haptic(); dismiss() }
         btnSimpan.setOnClickListener {
             it.haptic()
-            menuTitle = titleInput.text.toString().trim().ifBlank { "SCANER AI" }
             menuStyle = selectedTheme
             val newApiKey = apiKeyInput.text.toString().trim()
             val selProv = providers[selectedProvider]
