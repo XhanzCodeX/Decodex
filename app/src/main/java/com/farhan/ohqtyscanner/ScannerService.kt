@@ -1965,6 +1965,8 @@ class ScannerService : Service() {
         val apiUrlInput  = makeEditText(savedUrl.ifBlank { providers[selectedProvider].url }, "API Endpoint URL")
         val apiModelInput= makeEditText(savedModel.ifBlank { providers[selectedProvider].model }, "Nama model", 22)
 
+        apiKeyInput.transformationMethod = android.text.method.PasswordTransformationMethod.getInstance()
+
         // Render grid setelah field siap
         rebuildProviderGrid(apiKeyInput, apiUrlInput, apiModelInput)
         body.addView(providerGrid)

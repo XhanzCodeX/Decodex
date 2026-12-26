@@ -317,7 +317,9 @@ object MotifStore {
                 for (i in 0 until arr.length()) {
                     val o = arr.getJSONObject(i)
                     val id = o.getString("id")
-                    if (id in existingIds || id in deletedIds(ctx)) continue
+                    // Hapus yang dulu gagal di server dicoba lagi, supaya motif tidak muncul lagi di HP lain.
+                    if (id in deletedIds(ctx)) { try { deleteFromServer(id) } catch (_: Exception) {}; continue }
+                    if (id in existingIds) continue
                     val photoUrl = o.getString("photo_url")
                     val localFile = File(photosDir(ctx), "$id.jpg")
                     try {

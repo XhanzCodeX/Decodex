@@ -26,15 +26,25 @@ android {
     // UPDATE dari versi lama → install tanpa uninstall → data lokal tetap aman.
     signingConfigs {
         getByName("debug") {
-            storeFile = file("../keystore/debug.keystore")
-            storePassword = "android"
-            keyAlias = "androiddebugkey"
-            keyPassword = "android"
+            // Kunci rahasia datang dari GitHub Secrets. Kunci lama hanya cadangan selama Secrets belum dibuat.
+            val secretStore = System.getenv("KEYSTORE_FILE")
+            if (!secretStore.isNullOrBlank()) {
+                storeFile = file(secretStore)
+                storePassword = System.getenv("KEYSTORE_PASSWORD")
+                keyAlias = "decodex"
+                keyPassword = System.getenv("KEYSTORE_PASSWORD")
+            } else {
+                storeFile = file("../keystore/debug.keystore")
+                storePassword = "android"
+                keyAlias = "androiddebugkey"
+                keyPassword = "android"
+            }
         }
     }
     buildTypes {
         getByName("debug") {
             signingConfig = signingConfigs.getByName("debug")
+            isDebuggable = false // data aplikasi tidak bisa dibongkar lewat USB (run-as)
         }
     }
 
