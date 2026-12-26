@@ -121,7 +121,7 @@ class MainActivity : Activity() {
             else info.typeText("Izin floating window sudah aktif.")
         }, dp(10))
         add(buildPermission(IconView.Icon.ACCESS, "Accessibility", "Scroll & baca konten layar") {
-            info.typeText("Cari SCANER AI di daftar layanan, lalu aktifkan.")
+            info.typeText("Cari Decodex di daftar layanan, lalu aktifkan.")
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
         }, dp(10))
         add(buildPermission(IconView.Icon.CAPTURE, "Screen Capture", "Izinkan tangkap layar") {
@@ -434,7 +434,7 @@ class MainActivity : Activity() {
         }
         val who = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         who.addView(label("Farhan Kautsar", 18f, p.text, true))
-        who.addView(label("Developer  •  Scaner AI", 11f, p.accent))
+        who.addView(label("Developer  •  Decodex", 11f, p.accent))
         head.addView(who, LinearLayout.LayoutParams(0, -2, 1f))
         head.addView(label("✕", 16f, muted).apply {
             gravity = Gravity.CENTER

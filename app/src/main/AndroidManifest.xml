@@ -15,7 +15,7 @@
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher"
-        android:label="SCANER AI"
+        android:label="Decodex"
         android:supportsRtl="true"
         android:theme="@android:style/Theme.NoTitleBar">
 

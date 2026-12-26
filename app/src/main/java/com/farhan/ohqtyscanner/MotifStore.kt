@@ -88,7 +88,7 @@ object MotifStore {
     // menghukum semua kandidat rata.
     // v10: pengecilan foto bertahap (anti-aliasing), scan dicoba di 4 rotasi, dan hash
     // dari server tidak dipakai lagi (selalu dihitung ulang dari foto).
-    private const val ALGO_VERSION = 12 // v12: potongan persegi. v11: image embedding (MediaPipe MobileNetV3)
+    private const val ALGO_VERSION = 13 // v13: terang disamakan dulu + pola serat (LBP). v12: potongan persegi. v11: image embedding (MediaPipe MobileNetV3)
     private const val KEY_ALGO_VERSION = "hash_algo_version"
     private const val ASSET_DIR = "motifs"
     private const val ASSET_MANIFEST = "motifs/motifs.json"
@@ -538,7 +538,80 @@ object MotifStore {
     private const val SOLID_BELOW = 1.0
     private const val PATTERN_ABOVE = 2.2
 
-    private class ScanView(val vectors: List<FloatArray>, val color: DoubleArray, val texture: Double)
+    private class ScanView(
+        val vectors: List<FloatArray>, val color: DoubleArray, val rawColor: DoubleArray,
+        val texture: Double, val grain: FloatArray
+    )
+
+    /**
+     * Samakan terang: semua kanal dikali angka yang sama (perbandingan warna tetap),
+     * sampai bagian paling terang mendekati 230. Foto gelap jadi sebanding dengan foto terang.
+     */
+    private fun normalizeLight(src: Bitmap): Bitmap {
+        val scale = minOf(1f, 800f / maxOf(src.width, src.height))
+        val base = if (scale < 1f) smoothDownscale(
+            src, (src.width * scale).toInt().coerceAtLeast(1), (src.height * scale).toInt().coerceAtLeast(1)
+        ) else src
+        val w = base.width
+        val h = base.height
+        val px = IntArray(w * h)
+        base.getPixels(px, 0, w, 0, 0, w, h)
+        val hist = IntArray(256)
+        for (p in px) hist[(((p shr 16) and 0xFF) * 3 + ((p shr 8) and 0xFF) * 6 + (p and 0xFF)) / 10]++
+        var seen = 0
+        var top = 255
+        while (top > 0) {
+            seen += hist[top]
+            if (seen >= px.size / 20) break
+            top--
+        }
+        val gain = (230f / top.coerceAtLeast(1)).coerceIn(0.75f, 4f)
+        for (i in px.indices) {
+            val p = px[i]
+            val r = (((p shr 16) and 0xFF) * gain).toInt().coerceAtMost(255)
+            val g = (((p shr 8) and 0xFF) * gain).toInt().coerceAtMost(255)
+            val b = ((p and 0xFF) * gain).toInt().coerceAtMost(255)
+            px[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+        }
+        return Bitmap.createBitmap(px, w, h, Bitmap.Config.ARGB_8888)
+    }
+
+    /** Ciri serat (LBP): tahan terhadap terang-gelap dan putaran foto. Hasil: 10 bagian, total 1. */
+    private fun grain(bitmap: Bitmap): FloatArray {
+        val side = (minOf(bitmap.width, bitmap.height) * 0.7f).toInt().coerceAtLeast(1)
+        val center = Bitmap.createBitmap(bitmap, (bitmap.width - side) / 2, (bitmap.height - side) / 2, side, side)
+        val n = 128
+        val px = IntArray(n * n)
+        smoothDownscale(center, n, n).getPixels(px, 0, n, 0, 0, n, n)
+        val gray = IntArray(n * n) { i ->
+            val p = px[i]
+            (((p shr 16) and 0xFF) + ((p shr 8) and 0xFF) + (p and 0xFF)) / 3
+        }
+        val around = intArrayOf(-n - 1, -n, -n + 1, 1, n + 1, n, n - 1, -1)
+        val hist = FloatArray(10)
+        for (y in 1 until n - 1) for (x in 1 until n - 1) {
+            val i = y * n + x
+            var bits = 0
+            // +4: bintik noise kamera (terutama di foto gelap) tidak dihitung sebagai serat.
+            for (k in 0 until 8) if (gray[i + around[k]] > gray[i] + 4) bits = bits or (1 shl k)
+            val turned = ((bits shr 1) or (bits shl 7)) and 0xFF
+            val code = if (Integer.bitCount(bits xor turned) <= 2) Integer.bitCount(bits) else 9
+            hist[code] += 1f
+        }
+        val total = ((n - 2) * (n - 2)).toFloat()
+        for (i in hist.indices) hist[i] /= total
+        return hist
+    }
+
+    /** Selisih dua ciri serat (chi-square), 0 = sama, 1 = beda total. */
+    private fun grainDistance(a: FloatArray, b: FloatArray): Float {
+        var sum = 0f
+        for (i in a.indices) {
+            val s = a[i] + b[i]
+            if (s > 0f) sum += (a[i] - b[i]) * (a[i] - b[i]) / s
+        }
+        return sum / 2f
+    }
 
     /** Untuk ukur warna & tekstur cukup versi kecil, supaya hemat memori saat database besar. */
     private fun decodeSmall(path: String): Bitmap? {
@@ -553,19 +626,25 @@ object MotifStore {
 
     fun findMatches(ctx: Context, bitmap: Bitmap, topN: Int = 3): List<Pair<MotifEntry, Int>> {
         // Foto sudah dipotong pengguna ke area motif; dicoba di 4 arah.
+        val fixed = normalizeLight(bitmap)
         val views = listOf(
             ScanView(
                 listOf(0, 90, 180, 270).flatMap { parse(embed(ctx, rotate(bitmap, it))) },
+                meanLab(fixed),
                 meanLab(bitmap),
-                texture(bitmap)
+                texture(fixed),
+                grain(fixed)
             )
         )
         return loadAll(ctx)
             .map { m ->
                 val refs = parse(m.hash)
                 val photo = decodeSmall(m.photoFile)
-                val refColor = photo?.let { meanLab(it) }
-                val refTexture = photo?.let { texture(it) } ?: 0.0
+                val refFixed = photo?.let { normalizeLight(it) }
+                val refColor = refFixed?.let { meanLab(it) }
+                val refRawColor = photo?.let { meanLab(it) }
+                val refTexture = refFixed?.let { texture(it) } ?: 0.0
+                val refGrain = refFixed?.let { grain(it) }
                 val gap = views.minOf { v ->
                     val best = v.vectors.maxOfOrNull { q -> refs.maxOfOrNull { cosine(q, it) } ?: 0f } ?: 0f
                     val patternGap = 1f - best.coerceIn(0f, 1f)
@@ -575,11 +654,14 @@ object MotifStore {
                     // saja membuat foto yang sama bisa jatuh di dua sisi dan kehilangan 20%.
                     val mismatch = minOf(v.texture, refTexture) < SOLID_BELOW &&
                         maxOf(v.texture, refTexture) > PATTERN_ABOVE
-                    val color = colorDistance(v.color, refColor, bothSolid)
+                    // Warna polos dibandingkan apa adanya: terang-gelapnya bagian dari warnanya.
+                    val color = if (bothSolid) colorDistance(v.rawColor, refRawColor!!, true)
+                        else colorDistance(v.color, refColor, false)
+                    val grainGap = refGrain?.let { grainDistance(v.grain, it) } ?: 0f
                     // Warna polos: nilai dari warnanya saja. Selain itu pola dulu, warna
                     // mengurangi skor di atas toleransi 3 (pengaruh lampu).
                     if (bothSolid) color * 0.04f
-                    else patternGap + (color - 5f).coerceAtLeast(0f) * 0.02f +
+                    else patternGap + grainGap * 0.35f + (color - 5f).coerceAtLeast(0f) * 0.02f +
                         (if (mismatch) 0.2f else 0f)
                 }
                 m to (gap.coerceAtMost(1f) * 1000).toInt()
@@ -601,7 +683,7 @@ object MotifStore {
 
     /** Selisih warna Lab. Untuk motif berpola, terang-gelap dibobot 0,7 (tergantung lampu). */
     private fun colorDistance(a: DoubleArray, b: DoubleArray, bothSolid: Boolean): Float {
-        val dl = (a[0] - b[0]) * if (bothSolid) 1.0 else 0.5
+        val dl = (a[0] - b[0]) * if (bothSolid) 1.0 else 0.3
         val da = a[1] - b[1]
         val db = a[2] - b[2]
         return kotlin.math.sqrt(dl * dl + da * da + db * db).toFloat()
@@ -669,15 +751,16 @@ object MotifStore {
      */
     @Synchronized
     private fun embed(ctx: Context, bitmap: Bitmap): String {
-        val w = bitmap.width
-        val h = bitmap.height
+        val fixed = normalizeLight(bitmap)
+        val w = fixed.width
+        val h = fixed.height
         val side = minOf(w, h)
         val tiles = if (maxOf(w, h) < side * 1.3f) {
             val c = (side * 0.7f).toInt().coerceAtLeast(1)
-            listOf(bitmap, Bitmap.createBitmap(bitmap, (w - c) / 2, (h - c) / 2, c, c))
+            listOf(fixed, Bitmap.createBitmap(fixed, (w - c) / 2, (h - c) / 2, c, c))
         } else {
             listOf(0f, 0.5f, 1f).map { p ->
-                Bitmap.createBitmap(bitmap, ((w - side) * p).toInt(), ((h - side) * p).toInt(), side, side)
+                Bitmap.createBitmap(fixed, ((w - side) * p).toInt(), ((h - side) * p).toInt(), side, side)
             }
         }
         return tiles.joinToString("|") { bmp ->

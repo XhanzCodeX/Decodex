@@ -77,7 +77,7 @@ class ScannerService : Service() {
     // Kalau halaman sudah pernah dibaca (fingerprint sama), seluruh halaman di-skip.
     private val pageFingerprints = mutableSetOf<String>()
     private val prefs by lazy { getSharedPreferences("scanner_ai_settings", MODE_PRIVATE) }
-    private var menuTitle: String = "SCANER AI"
+    private var menuTitle: String = "Decodex"
     private var bubbleOpacity: Int = 100
     private var menuStyle: Int = 0
     private val handler = Handler(Looper.getMainLooper())
@@ -140,7 +140,7 @@ class ScannerService : Service() {
     override fun onCreate() {
         super.onCreate()
         UpdateGate.refresh(this)
-        menuTitle = prefs.getString("menu_title", "SCANER AI") ?: "SCANER AI"
+        menuTitle = prefs.getString("menu_title", "Decodex") ?: "Decodex"
         bubbleOpacity = prefs.getInt("bubble_opacity", 100).coerceIn(20, 100)
         menuStyle = prefs.getInt("menu_style", 0).coerceIn(0, Ui.themeNames.lastIndex)
         menuX = prefs.getInt("menu_x", -1)
@@ -419,7 +419,7 @@ class ScannerService : Service() {
         val channelId = "ohqty_scanner"
         if (Build.VERSION.SDK_INT >= 26) {
             val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
-            nm.createNotificationChannel(NotificationChannel(channelId, "OHQty Scanner", NotificationManager.IMPORTANCE_LOW))
+            nm.createNotificationChannel(NotificationChannel(channelId, "Decodex", NotificationManager.IMPORTANCE_LOW))
         }
         val toggle = android.app.PendingIntent.getService(
             this, 1,
@@ -432,7 +432,7 @@ class ScannerService : Service() {
         ).build()
         val text = if (bubbleHidden) "Logo disembunyikan • ketuk layar 2x atau tekan TAMPILKAN LOGO"
                    else "Tekan logo Q untuk memilih Auto Scan atau Manual Scan"
-        return Notification.Builder(this, channelId).setContentTitle("OHQty Scanner aktif")
+        return Notification.Builder(this, channelId).setContentTitle("Decodex aktif")
             .setContentText(text)
             .setSmallIcon(android.R.drawable.ic_menu_search)
             .addAction(action)
@@ -2590,9 +2590,9 @@ class ScannerService : Service() {
 
                     val service = ScrollAccessibilityService.current
                     if (service == null) {
-                        stoppedReason = "Accessibility mati. Pengaturan > Aksesibilitas > OHQty Scanner: matikan lalu nyalakan lagi"
+                        stoppedReason = "Accessibility mati. Pengaturan > Aksesibilitas > Decodex: matikan lalu nyalakan lagi"
                         handler.post {
-                            android.widget.Toast.makeText(this@ScannerService, "Accessibility OHQty Scanner mati. Nyalakan lagi lalu scan ulang.", android.widget.Toast.LENGTH_LONG).show()
+                            android.widget.Toast.makeText(this@ScannerService, "Accessibility Decodex mati. Nyalakan lagi lalu scan ulang.", android.widget.Toast.LENGTH_LONG).show()
                             try {
                                 startActivity(Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS)
                                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
@@ -2873,7 +2873,7 @@ class ScannerService : Service() {
             letterSpacing = .04f
         })
         textCol.addView(TextView(this).apply {
-            text = "SCANER AI  ·  IQ02 INQUIRY RESULT"
+            text = "Decodex  ·  IQ02 INQUIRY RESULT"
             textSize = 9f
             setTextColor(Color.argb(120, Color.red(accent), Color.green(accent), Color.blue(accent)))
             letterSpacing = .10f
@@ -4449,7 +4449,7 @@ class ScannerService : Service() {
             letterSpacing = .07f
         })
         titleCol.addView(TextView(this).apply {
-            text = "SCANER AI  ·  $providerName"; textSize = 9f
+            text = "Decodex  ·  $providerName"; textSize = 9f
             setTextColor(Ui.alpha(accent, 175)); letterSpacing = .18f
             setPadding(0, dp(1), 0, 0)
         })
@@ -4783,7 +4783,7 @@ class ScannerService : Service() {
                                 .header("content-type", "application/json")
                             if (API_URL.contains("openrouter.ai")) {
                                 reqBuilder.header("HTTP-Referer", "https://github.com/XhanzCodeX/OHQty-Scanner")
-                                reqBuilder.header("X-Title", "OHQty Scanner")
+                                reqBuilder.header("X-Title", "Decodex")
                             }
                             val req = reqBuilder.post(body.toRequestBody("application/json".toMediaType())).build()
                             val resp = client.newCall(req).execute()
@@ -5325,7 +5325,7 @@ Instruksi:
                                 .header("content-type", "application/json")
                             if (API_URL.contains("openrouter.ai")) {
                                 reqBuilder.header("HTTP-Referer", "https://github.com/XhanzCodeX/OHQty-Scanner")
-                                reqBuilder.header("X-Title", "OHQty Scanner")
+                                reqBuilder.header("X-Title", "Decodex")
                             }
                             val resp = client.newCall(reqBuilder.post(body.toRequestBody("application/json".toMediaType())).build()).execute()
                             val rb = resp.body?.string() ?: ""
