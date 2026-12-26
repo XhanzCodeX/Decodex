@@ -54,12 +54,24 @@ object Ui {
     }
 
     /** Urutan = nilai "menu_style" di pengaturan. */
-    val themeNames = listOf("Emerald", "Sapphire", "Graphite", "Crimson", "Navy Korporat", "Graphite Emas", "Slate Teal", "Hacker Terminal")
+    val themeNames = listOf("Emerald", "Sapphire", "Graphite", "Crimson", "Navy Korporat", "Graphite Emas", "Slate Teal", "Hacker Terminal", "Hacker Merah", "Hacker Biru")
 
     /** Aksen khusus tema Hacker; dipakai FloatingPanel untuk memasang font monospace. */
     val HACKER_ACCENT = Color.rgb(57, 255, 20)
 
+    private val HACKER_RED = Color.rgb(255, 45, 70)
+    private val HACKER_BLUE = Color.rgb(0, 200, 255)
+
+    /** Tema hacker dikenali dari warna aksennya (dipakai untuk font dan efek). */
+    fun isHacker(accent: Int) = accent == HACKER_ACCENT || accent == HACKER_RED || accent == HACKER_BLUE
+
     fun palette(style: Int): Palette = when (style) {
+        8 -> Palette(
+            HACKER_RED, Color.rgb(190, 20, 45), Color.rgb(12, 3, 5), Color.rgb(0, 0, 0), Color.rgb(24, 8, 11), Color.rgb(36, 12, 16), Color.rgb(255, 215, 220), Color.rgb(24, 0, 4)
+        )
+        9 -> Palette(
+            HACKER_BLUE, Color.rgb(0, 120, 220), Color.rgb(2, 7, 14), Color.rgb(0, 0, 0), Color.rgb(6, 17, 30), Color.rgb(10, 27, 46), Color.rgb(205, 238, 255), Color.rgb(0, 14, 26)
+        )
         7 -> Palette(
             HACKER_ACCENT, Color.rgb(0, 200, 70), Color.rgb(3, 10, 4), Color.rgb(0, 0, 0), Color.rgb(8, 20, 10), Color.rgb(12, 30, 15), Color.rgb(200, 255, 200), Color.rgb(0, 20, 0)
         )

@@ -117,7 +117,7 @@ class FloatingPanel(
 
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
         // Tema Hacker: pasang monospace setelah layout, termasuk teks yang muncul belakangan.
-        if (accent == Ui.HACKER_ACCENT) { removeCallbacks(applyMono); post(applyMono) }
+        if (Ui.isHacker(accent)) { removeCallbacks(applyMono); post(applyMono) }
         val w = right - left; val h = bottom - top
         rain.layout(0, 0, w, h)
         content.layout(0, 0, content.measuredWidth, content.measuredHeight)
@@ -157,6 +157,27 @@ class FloatingPanel(
         sweepShader?.let {
             sweepMatrix.setRotate(phase * 360f, w / 2f, h / 2f); it.setLocalMatrix(sweepMatrix)
             canvas.drawRoundRect(rect, r, r, sweepPaint)
+        }
+        if (Ui.isHacker(accent)) drawHud(canvas, w, h)
+    }
+
+    private val hudPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+
+    /** Efek tema Hacker: garis pindai tipis dan sudut bidik. Hanya beberapa garis per frame. */
+    private fun drawHud(canvas: Canvas, w: Float, h: Float) {
+        val pad = dp(6f)
+        hudPaint.color = accent
+        val y = pad + (h - 2 * pad) * ((phase * 2f) % 1f)
+        hudPaint.strokeWidth = dp(1f)
+        hudPaint.alpha = 55
+        canvas.drawLine(pad, y, w - pad, y, hudPaint)
+        hudPaint.strokeWidth = dp(2f)
+        hudPaint.alpha = 230
+        val len = dp(16f)
+        val a = dp(3f)
+        for ((x, sx) in listOf(a to 1f, w - a to -1f)) for ((cy, sy) in listOf(a to 1f, h - a to -1f)) {
+            canvas.drawLine(x, cy, x + sx * len, cy, hudPaint)
+            canvas.drawLine(x, cy, x, cy + sy * len, hudPaint)
         }
     }
 

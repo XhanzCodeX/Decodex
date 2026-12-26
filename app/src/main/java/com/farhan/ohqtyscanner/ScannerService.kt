@@ -1061,8 +1061,8 @@ class ScannerService : Service() {
 
         // ── Panel ─────────────────────────────────────────────────────
         val rain = MatrixRainView(this).apply {
-            alpha = if (menuStyle == 7) 0.18f else 0f
-            visibility = if (menuStyle == 7) View.VISIBLE else View.GONE
+            alpha = if (menuStyle >= 7) 0.16f else 0f
+            visibility = if (menuStyle >= 7) View.VISIBLE else View.GONE
             frameDelay = 120L
             setColor(accent)
         }
@@ -1070,7 +1070,7 @@ class ScannerService : Service() {
             setPadding(dp(12), dp(12), dp(5), dp(5))
         }
         val newPanel = FloatingPanel(
-            this, rain, content, grip, baseW, dp(if (menuStyle == 7) 6 else 24).toFloat(), accent, pal.accent2, menuScale
+            this, rain, content, grip, baseW, dp(if (menuStyle >= 7) 6 else 24).toFloat(), accent, pal.accent2, menuScale
         ) { s, done -> onPanelScaled(s, done) }
         newPanel.background = Ui.grad(
             intArrayOf(
@@ -5686,20 +5686,29 @@ Instruksi:
                         .filter { it.isNotBlank() && !it.contains("TOTAL KESELURUHAN", ignoreCase = true) }
                     val displayLines = summaryLines.take(5)
                     val more = summaryLines.size - displayLines.size
-                    for (line in displayLines) {
-                        card.addView(TextView(this).apply {
+                    val detail = mutableListOf<View>()
+                    for (line in summaryLines) {
+                        val row = TextView(this).apply {
                             text = "  $line"
                             textSize = 11f; setTextColor(Ui.alpha(pal.text, 190))
                             typeface = android.graphics.Typeface.MONOSPACE
                             layoutParams = LinearLayout.LayoutParams(-1, -2).also { it.bottomMargin = dp(2) }
-                        })
+                        }
+                        detail.add(row)
+                        card.addView(row)
                     }
-                    if (more > 0) {
-                        card.addView(TextView(this).apply {
-                            text = "  +$more item lagi…"
-                            textSize = 10f; setTextColor(Ui.alpha(accent, 150))
-                            typeface = android.graphics.Typeface.MONOSPACE
-                        })
+                    detail.drop(5).forEach { it.visibility = View.GONE }
+                    val hint = TextView(this).apply {
+                        text = if (more > 0) "Ketuk untuk detail (+$more baris)" else "Ketuk untuk detail"
+                        textSize = 10f; setTextColor(Ui.alpha(accent, 190))
+                        setPadding(0, dp(4), 0, 0)
+                    }
+                    card.addView(hint)
+                    var open = false
+                    card.setOnClickListener {
+                        open = !open
+                        detail.drop(5).forEach { it.visibility = if (open) View.VISIBLE else View.GONE }
+                        hint.text = if (open) "Ketuk untuk tutup" else if (more > 0) "Ketuk untuk detail (+$more baris)" else "Ketuk untuk detail"
                     }
                     layout.addView(card)
                 }
@@ -5752,13 +5761,14 @@ Instruksi:
                         letterSpacing = .20f
                     })
                     val soalPreview = entry.question.take(140).replace('\n', ' ')
-                    card.addView(TextView(this).apply {
+                    val soalView = TextView(this).apply {
                         text = soalPreview + if (entry.question.length > 140) "…" else ""
                         textSize = 11.5f; setTextColor(Ui.alpha(pal.text, 215))
                         typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
                         setLineSpacing(0f, 1.3f)
                         layoutParams = LinearLayout.LayoutParams(-1, -2).also { it.bottomMargin = dp(5) }
-                    })
+                    }
+                    card.addView(soalView)
                     // Divider
                     card.addView(View(this).apply {
                         background = Ui.rect(Ui.alpha(accent, 35), 0f)
@@ -5775,11 +5785,25 @@ Instruksi:
                         letterSpacing = .20f
                     })
                     val jawabanPreview = entry.answer.take(180).replace('\n', ' ')
-                    card.addView(TextView(this).apply {
+                    val jawabView = TextView(this).apply {
                         text = jawabanPreview + if (entry.answer.length > 180) "…" else ""
                         textSize = 11f; setTextColor(Ui.alpha(pal.text, 180))
                         setLineSpacing(0f, 1.3f)
-                    })
+                    }
+                    card.addView(jawabView)
+                    val hint = TextView(this).apply {
+                        text = "Ketuk untuk detail"
+                        textSize = 10f; setTextColor(Ui.alpha(accent, 190))
+                        setPadding(0, dp(6), 0, 0)
+                    }
+                    card.addView(hint)
+                    var open = false
+                    card.setOnClickListener {
+                        open = !open
+                        soalView.text = if (open) entry.question else soalPreview + if (entry.question.length > 140) "…" else ""
+                        jawabView.text = if (open) entry.answer else jawabanPreview + if (entry.answer.length > 180) "…" else ""
+                        hint.text = if (open) "Ketuk untuk tutup" else "Ketuk untuk detail"
+                    }
                     layout.addView(card)
                 }
             }
