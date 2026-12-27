@@ -926,13 +926,14 @@ class ScannerService : Service() {
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(baseW, LinearLayout.LayoutParams.MATCH_PARENT)
             addView(row3)
-            // "Scan Motif" ditaruh tepat di bawah Pengaturan — database online (Supabase) + cache lokal.
-            addView(
-                menuTile(IconView.Icon.CAPTURE, "SCAN MOTIF", "Tersinkron online", pal) {
-                    hideMenu(); showMotifPanel()
-                },
-                LinearLayout.LayoutParams(-1, LinearLayout.LayoutParams.WRAP_CONTENT).also { it.topMargin = dp(8) }
+            val row4 = tileRow(
+                menuTile(IconView.Icon.CAPTURE, "SCAN MOTIF", "Tersinkron online", pal) { hideMenu(); showMotifPanel() },
+                menuTile(IconView.Icon.BOLT, "SCAN TIRAN", "Coming soon", pal) {
+                    showThemedInfo(title = "Scan Tiran", message = "Fitur ini segera hadir (coming soon).", icon = IconView.Icon.BOLT)
+                }
             )
+            row4.layoutParams = (row4.layoutParams as LinearLayout.LayoutParams).also { it.topMargin = dp(8) }
+            addView(row4)
         }
 
         val pagesRow = LinearLayout(this).apply {
@@ -3133,18 +3134,21 @@ class ScannerService : Service() {
         }
 
         val headerRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
         }
-        val iconBox = FrameLayout(this).apply { background = Ui.rect(Ui.alpha(accent, 32), dp(11).toFloat()) }
-        iconBox.addView(IconView(this, icon, accent), FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER))
-        headerRow.addView(iconBox, LinearLayout.LayoutParams(dp(34), dp(34)))
+        val iconBox = FrameLayout(this).apply {
+            background = Ui.grad(intArrayOf(accent, pal.accent2), GradientDrawable.Orientation.TL_BR, dp(28).toFloat())
+        }
+        iconBox.addView(IconView(this, icon, pal.onAccent, 2.6f), FrameLayout.LayoutParams(dp(26), dp(26), Gravity.CENTER))
+        headerRow.addView(iconBox, LinearLayout.LayoutParams(dp(56), dp(56)))
         headerRow.addView(TextView(this).apply {
             text = title; textSize = 14.5f
             setTextColor(pal.text)
             typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
             setLineSpacing(0f, 1.15f)
-            layoutParams = LinearLayout.LayoutParams(0, -2, 1f).also { it.marginStart = dp(12) }
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(12) }
         })
         if (title.isNotEmpty()) card.addView(headerRow)
 
@@ -3153,7 +3157,8 @@ class ScannerService : Service() {
                 text = message; textSize = 12.5f
                 setTextColor(Ui.alpha(pal.text, 195))
                 setLineSpacing(dp(2).toFloat(), 1f)
-                setPadding(0, dp(14), 0, 0)
+                gravity = Gravity.CENTER
+                setPadding(0, dp(10), 0, 0)
             })
         }
 
@@ -3225,6 +3230,9 @@ class ScannerService : Service() {
                 }
                 btnRow.addView(b, LinearLayout.LayoutParams(-2, -2).also { if (i > 0) it.marginStart = dp(8) })
             }
+            for (k in 0 until btnRow.childCount) {
+                btnRow.getChildAt(k).layoutParams = LinearLayout.LayoutParams(0, dp(44), 1f).also { if (k > 0) it.marginStart = dp(10) }
+            }
             card.addView(btnRow, LinearLayout.LayoutParams(-1, -2).also {
                 it.gravity = Gravity.END
             })
@@ -3235,6 +3243,14 @@ class ScannerService : Service() {
         card.alpha = 0f; card.scaleX = 0.9f; card.scaleY = 0.9f
         card.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(220)
             .setInterpolator(android.view.animation.OvershootInterpolator(1.3f)).start()
+    }
+
+    /** true kalau HP benar-benar tersambung ke internet. */
+    private fun isOnline(): Boolean {
+        val cm = getSystemService(android.net.ConnectivityManager::class.java) ?: return false
+        val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return false
+        return caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)
     }
 
     /** Info sederhana: judul + pesan + satu tombol. */
@@ -3376,11 +3392,11 @@ class ScannerService : Service() {
             typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
             letterSpacing = .06f
         })
-        val syncErr = MotifStore.lastSyncError(this)
+        val online = isOnline()
         titleCol.addView(TextView(this).apply {
-            text = if (syncErr != null) "⚠ SERVER BERMASALAH · $count KODE LOKAL" else "ONLINE + OFFLINE · $count KODE"
+            text = if (online) "ANDA ONLINE · $count KODE" else "ANDA OFFLINE · $count KODE"
             textSize = 9f
-            setTextColor(if (syncErr != null) Color.rgb(255, 150, 90) else Ui.alpha(accent, 170))
+            setTextColor(if (online) Ui.alpha(accent, 190) else Color.rgb(255, 150, 90))
             letterSpacing = .14f
             setPadding(0, dp(2), 0, 0)
         })
@@ -3416,14 +3432,13 @@ class ScannerService : Service() {
         }
         // ── Peringatan kalau sinkron server terakhir gagal — supaya pengguna TAHU
         // motif yang ditambah TIDAK benar-benar aman di server (bukan ditelan diam-diam).
-        if (syncErr != null) {
+        if (!online) {
             body.addView(TextView(this).apply {
-                text = "⚠ $syncErr\n\nMotif yang kamu tambah TIDAK tersimpan di server selama ini bermasalah — kalau app di-uninstall/reset sekarang, motif baru bisa hilang. Cek pengaturan Supabase (RLS policy tabel \"motifs\" & bucket \"motif-photos\")."
-                textSize = 10.5f
+                text = "Anda sedang di mode offline"
+                textSize = 11.5f; gravity = Gravity.CENTER
                 setTextColor(Color.rgb(255, 180, 140))
-                setLineSpacing(dp(2).toFloat(), 1.2f)
-                setPadding(dp(10), dp(9), dp(10), dp(9))
-                background = Ui.rect(Color.argb(40, 255, 140, 60), dp(10).toFloat(), Color.argb(90, 255, 140, 60), dp(1))
+                setPadding(dp(10), dp(10), dp(10), dp(10))
+                background = Ui.rect(Color.argb(40, 255, 140, 60), dp(12).toFloat(), Color.argb(90, 255, 140, 60), dp(1))
                 layoutParams = LinearLayout.LayoutParams(-1, -2).also { it.bottomMargin = dp(10) }
             })
         }
@@ -3469,7 +3484,7 @@ class ScannerService : Service() {
                         }
                         val show = {
                             showThemedInfo(
-                                title = if (err != null) "⚠ Sinkron Gagal" else "✅ Sinkron Selesai",
+                                title = if (err != null) "Sinkron Gagal" else "Sinkron Selesai",
                                 message = msg,
                                 icon = if (err != null) IconView.Icon.RESET else IconView.Icon.CHECK
                             )

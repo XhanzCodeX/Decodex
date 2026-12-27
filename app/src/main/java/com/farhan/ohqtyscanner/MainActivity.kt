@@ -228,7 +228,7 @@ class MainActivity : Activity() {
     // ── Hero ──────────────────────────────────────────────────────────
     private fun buildHero(): View {
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        col.addView(android.widget.ImageView(this).apply {
+        col.addView(LightningLogoView(this, p.accent).apply {
             setImageBitmap(Logo.themed(resources, p.accent))
             adjustViewBounds = true
             scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
@@ -731,50 +731,136 @@ class MainActivity : Activity() {
     // ── Login database ────────────────────────────────────────────────
     private fun buildDbLogin(): View {
         DbAuth.init(this)
-        val button = android.widget.Button(this)
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+            isClickable = true; isFocusable = true
+            background = Ui.ripple(Ui.alpha(p.accent, 60), glass(18), dp(18).toFloat())
+            pressable(0.97f)
+        }
+        val iconBox = FrameLayout(this).apply {
+            background = Ui.rect(Ui.alpha(p.accent, 26), dp(14).toFloat(), Ui.alpha(p.accent, 70), dp(1))
+        }
+        iconBox.addView(IconView(this, IconView.Icon.LAYERS, p.accent), FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER))
+        row.addView(iconBox, LinearLayout.LayoutParams(dp(46), dp(46)))
+        val title = TextView(this).apply {
+            text = "Database Motif"; textSize = 14.5f
+            setTextColor(p.text)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+        }
+        val sub = TextView(this).apply {
+            textSize = 11.5f; maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
+            setTextColor(Ui.alpha(p.text, 140))
+            setPadding(0, dp(3), 0, 0)
+        }
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        col.addView(title)
+        col.addView(sub)
+        row.addView(col, LinearLayout.LayoutParams(0, -2, 1f).also { it.marginStart = dp(14); it.marginEnd = dp(8) })
+        val pill = TextView(this).apply {
+            textSize = 11f; letterSpacing = 0.1f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+        }
+        row.addView(pill)
+
         fun refresh() {
-            button.text = if (DbAuth.email.isEmpty()) "LOGIN DATABASE MOTIF" else "LOGOUT  ·  ${DbAuth.email}"
+            val logged = DbAuth.email.isNotEmpty()
+            sub.text = if (logged) "Admin  ·  ${DbAuth.email}" else "Login untuk mengelola motif"
+            pill.text = if (logged) "KELUAR" else "MASUK"
+            pill.setTextColor(if (logged) p.accent else p.onAccent)
+            pill.background = if (logged) Ui.rect(Ui.alpha(p.accent, 24), dp(20).toFloat(), Ui.alpha(p.accent, 130), dp(1))
+                else Ui.rect(p.accent, dp(20).toFloat())
         }
         refresh()
-        button.isAllCaps = false
-        button.setOnClickListener {
-            if (DbAuth.email.isNotEmpty()) {
+        row.setOnClickListener {
+            it.haptic()
+            showDbDialog { refresh() }
+        }
+        return row
+    }
+
+    /** Dialog login / keluar dengan warna tema. */
+    private fun showDbDialog(done: () -> Unit) {
+        val logged = DbAuth.email.isNotEmpty()
+        val dialog = android.app.Dialog(this)
+        dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(22), dp(22), dp(22), dp(18))
+            background = Ui.rect(p.surface, dp(22).toFloat(), Ui.alpha(p.accent, 110), dp(1))
+        }
+        fun label(value: String, size: Float, color: Int) = TextView(this).apply {
+            text = value; textSize = size; setTextColor(color)
+        }
+        box.addView(label(if (logged) "Keluar dari akun?" else "Login Database", 18f, p.text).apply {
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+        })
+        box.addView(label(
+            if (logged) DbAuth.email else "Khusus admin untuk tambah, ubah, dan hapus motif.",
+            12f, Ui.alpha(p.text, 150)
+        ).apply { setPadding(0, dp(6), 0, dp(8)) })
+
+        fun field(tip: String, type: Int) = android.widget.EditText(this).apply {
+            hint = tip; textSize = 14f; setSingleLine()
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or type
+            setTextColor(p.text); setHintTextColor(Ui.alpha(p.text, 100))
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            background = Ui.rect(p.surfaceHi, dp(12).toFloat(), Ui.alpha(p.accent, 60), dp(1))
+            box.addView(this, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(10) })
+        }
+        val mail = if (logged) null else field("Email", android.text.InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS)
+        val pass = if (logged) null else field("Password", android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD)
+
+        fun button(value: String, filled: Boolean) = label(value, 13f, if (filled) p.onAccent else Ui.alpha(p.text, 190)).apply {
+            gravity = Gravity.CENTER
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            isClickable = true
+            background = if (filled) Ui.rect(p.accent, dp(14).toFloat())
+                else Ui.rect(p.surfaceHi, dp(14).toFloat(), Ui.alpha(p.text, 30), dp(1))
+        }
+        val cancel = button("Batal", false)
+        val ok = button(if (logged) "Keluar" else "Masuk", true)
+        val actions = LinearLayout(this)
+        actions.addView(cancel, LinearLayout.LayoutParams(0, dp(46), 1f))
+        actions.addView(ok, LinearLayout.LayoutParams(0, dp(46), 1f).also { it.marginStart = dp(10) })
+        box.addView(actions, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(18) })
+
+        cancel.setOnClickListener { dialog.dismiss() }
+        ok.setOnClickListener {
+            if (logged) {
                 DbAuth.logout()
-                refresh()
-                return@setOnClickListener
-            }
-            val mail = android.widget.EditText(this).apply {
-                hint = "Email"
-                inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS
-            }
-            val pass = android.widget.EditText(this).apply {
-                hint = "Password"
-                inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
-            }
-            val form = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dp(20), dp(8), dp(20), 0)
-                addView(mail)
-                addView(pass)
-            }
-            android.app.AlertDialog.Builder(this)
-                .setTitle("Login database motif")
-                .setView(form)
-                .setNegativeButton("Batal", null)
-                .setPositiveButton("Masuk") { _, _ ->
-                    val m = mail.text.toString().trim()
-                    val p = pass.text.toString()
+                done()
+                dialog.dismiss()
+            } else {
+                val m = mail?.text.toString().trim()
+                val pw = pass?.text.toString()
+                if (m.isNotEmpty() && pw.isNotEmpty()) {
+                    ok.isEnabled = false
+                    ok.text = "Memproses..."
                     Thread {
-                        val error = DbAuth.login(m, p)
+                        val error = DbAuth.login(m, pw)
                         runOnUiThread {
+                            if (isDestroyed) return@runOnUiThread
                             android.widget.Toast.makeText(this, error ?: "Login berhasil", android.widget.Toast.LENGTH_LONG).show()
-                            refresh()
+                            if (error == null) {
+                                done()
+                                dialog.dismiss()
+                            } else {
+                                ok.isEnabled = true
+                                ok.text = "Masuk"
+                            }
                         }
                     }.start()
                 }
-                .show()
+            }
         }
-        return button
+        dialog.setContentView(box)
+        dialog.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(0))
+        dialog.show()
+        dialog.window?.setLayout((resources.displayMetrics.widthPixels * 0.88f).toInt(), -2)
     }
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()

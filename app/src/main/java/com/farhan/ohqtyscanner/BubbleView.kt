@@ -42,7 +42,7 @@ class BubbleView(context: Context, private var pal: Ui.Palette) : FrameLayout(co
 
     /** Radius badan bubble (dp). Sisa ruang di jendela dipakai untuk gelombang pulse. */
     private val bodyR = 29f * d
-    private val art = BitmapFactory.decodeResource(resources, R.drawable.bubble_decodex)
+    private var art = Logo.bubble(resources, pal.accent)
     private val artPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
 
     init {
@@ -53,6 +53,7 @@ class BubbleView(context: Context, private var pal: Ui.Palette) : FrameLayout(co
 
     fun applyPalette(p: Ui.Palette) {
         pal = p
+        art = Logo.bubble(resources, p.accent)
         icon.set(IconView.Icon.SPARKLE, p.accent)
         label.setTextColor(Ui.alpha(p.accent, 200))
         pulsePaint.color = p.accent

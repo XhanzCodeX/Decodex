@@ -204,7 +204,15 @@ object MotifStore {
                 error = e.message
             }
         }
-        prefs(ctx).edit().putStringSet(KEY_RENAME_PENDING, renamePending(ctx) - changed + failed).apply()
+        val refused = failed.filter { it in syncedIds(ctx) }.toSet()
+        if (refused.isNotEmpty()) {
+            synchronized(lock) {
+                saveAll(ctx, loadAll(ctx).map { if (it.id in refused) it.copy(name = oldName) else it })
+            }
+            error = if (DbAuth.email.isEmpty()) "Kode tidak diganti. Login Database dulu."
+                else "Kode tidak diganti: ${error ?: "server menolak."}"
+        }
+        prefs(ctx).edit().putStringSet(KEY_RENAME_PENDING, renamePending(ctx) - changed + (failed - refused)).apply()
         setLastSyncError(ctx, error)
     }
 
@@ -260,23 +268,35 @@ object MotifStore {
         return entry
     }
 
-    fun deleteMotif(ctx: Context, id: String) {
-        synchronized(lock) {
-            val all = loadAll(ctx)
-            val target = all.find { it.id == id } ?: return
-            try { File(target.photoFile).delete() } catch (_: Exception) {}
-            saveAll(ctx, all - target)
-            prefs(ctx).edit().putStringSet(KEY_DELETED, deletedIds(ctx) + id).apply()
-        }
+    fun deleteMotif(ctx: Context, id: String): Unit = synchronized(syncLock) {
+        if (loadAll(ctx).none { it.id == id }) return@synchronized
+        val onServer = id in syncedIds(ctx)
+        var removed = false
+        var failure: String? = null
         try {
-            val removed = deleteFromServer(id)
+            removed = deleteFromServer(id)
+        } catch (e: Exception) {
+            failure = e.message ?: "tidak diketahui"
+        }
+        // Motif yang ada di server hanya dihapus di HP kalau server benar-benar menghapusnya.
+        if (onServer && !removed) {
             setLastSyncError(
                 ctx,
-                if (!removed && id in syncedIds(ctx)) "Server tidak menghapus motif ini. Cek izin hapus (RLS) Supabase." else null
+                if (DbAuth.email.isEmpty()) "Motif tidak dihapus. Login Database dulu."
+                else "Motif tidak dihapus. Server menolak atau tidak terhubung" + (failure?.let { ": $it" } ?: ".")
             )
-        } catch (e: Exception) {
-            setLastSyncError(ctx, "Hapus di server gagal: ${e.message ?: "tidak diketahui"}")
+            return@synchronized
         }
+        synchronized(lock) {
+            val all = loadAll(ctx)
+            val target = all.find { it.id == id }
+            if (target != null) {
+                try { File(target.photoFile).delete() } catch (_: Exception) {}
+                saveAll(ctx, all - target)
+                prefs(ctx).edit().putStringSet(KEY_DELETED, deletedIds(ctx) + id).apply()
+            }
+        }
+        setLastSyncError(ctx, failure?.let { "Hapus di server gagal: $it" })
     }
 
     /**
