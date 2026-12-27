@@ -56,15 +56,13 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // Layar pembuka hanya saat aplikasi baru dibuka, bukan saat layar dibuat ulang (mis. ganti tema).
-        if (savedInstanceState == null && !splashShown) {
-            splashShown = true
+        // Layar pembuka tiap aplikasi dibuka dari ikon (tidak saat layar dibuat ulang, mis. ganti tema).
+        // Tidak memakai penanda statis: proses tetap hidup karena layanan scanner/aksesibilitas.
+        if (savedInstanceState == null && intent?.action == android.content.Intent.ACTION_MAIN) {
             val accent = Ui.palette(prefs.getInt("menu_style", 0).coerceIn(0, Ui.themeNames.lastIndex)).accent
-            window.decorView.post {
-                (window.decorView as android.view.ViewGroup).addView(
-                    SplashView(this, accent), android.view.ViewGroup.LayoutParams(-1, -1)
-                )
-            }
+            (window.decorView as android.view.ViewGroup).addView(
+                SplashView(this, accent), android.view.ViewGroup.LayoutParams(-1, -1)
+            )
         }
         style = prefs.getInt("menu_style", 0).coerceIn(0, Ui.themeNames.lastIndex)
         p = Ui.palette(style)
@@ -876,7 +874,6 @@ class MainActivity : Activity() {
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
     companion object {
-        private var splashShown = false
         /**
          * Android 14+ mengizinkan pengguna memilih "satu aplikasi" saja; capture
          * lalu otomatis berhenti begitu aplikasi itu ditutup/ditinggalkan.
