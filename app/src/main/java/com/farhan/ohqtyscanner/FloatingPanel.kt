@@ -112,10 +112,12 @@ class FloatingPanel(
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         if (fullW > 0) {
             fun exact(v: Int) = MeasureSpec.makeMeasureSpec(v, MeasureSpec.EXACTLY)
-            content.measure(exact(fullW), exact(fullH))
-            rain.measure(exact(fullW), exact(fullH))
+            // fullH < 0: isi seluruh tinggi jendela (sudah dikurangi keyboard oleh Android).
+            val h = if (fullH < 0) MeasureSpec.getSize(heightMeasureSpec) else fullH
+            content.measure(exact(fullW), exact(h))
+            rain.measure(exact(fullW), exact(h))
             grip.measure(exact(gripSize), exact(gripSize))
-            setMeasuredDimension(fullW, fullH)
+            setMeasuredDimension(fullW, h)
             return
         }
         content.measure(MeasureSpec.makeMeasureSpec(baseWidthPx, MeasureSpec.EXACTLY),

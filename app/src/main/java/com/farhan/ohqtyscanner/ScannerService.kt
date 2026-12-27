@@ -3286,33 +3286,30 @@ class ScannerService : Service() {
         options: List<Pair<String, () -> Unit>>, cancelLabel: String = "Batal"
     ) {
         themedDialogWindow(
-            title = title, icon = icon,
+            title = title, icon = icon, widthDp = 260,
             actions = listOf(DialogAction(cancelLabel, style = 0)),
             body = { dismiss ->
                 val pal = currentPal()
                 LinearLayout(this).apply {
-                    orientation = LinearLayout.VERTICAL
+                    orientation = LinearLayout.HORIZONTAL
                     options.forEachIndexed { idx, (label, action) ->
-                        val row = LinearLayout(this@ScannerService).apply {
-                            orientation = LinearLayout.HORIZONTAL
-                            gravity = Gravity.CENTER_VERTICAL
-                            setPadding(dp(14), dp(13), dp(14), dp(13))
+                        val tile = TextView(this@ScannerService).apply {
+                            // "📷  Kamera" -> ikon di atas, nama di bawah
+                            text = label.replace("  ", "\n")
+                            textSize = 13f; gravity = Gravity.CENTER
+                            setTextColor(pal.text)
+                            setLineSpacing(dp(4).toFloat(), 1f)
+                            setPadding(dp(6), dp(12), dp(6), dp(12))
                             isClickable = true; isFocusable = true
                             background = Ui.ripple(
                                 Ui.alpha(pal.accent, 55),
-                                Ui.rect(Ui.alpha(pal.surfaceHi, 180), dp(12).toFloat(), Ui.alpha(pal.accent, 40), dp(1)),
-                                dp(12).toFloat()
+                                Ui.rect(Ui.alpha(pal.accent, 24), dp(14).toFloat(), Ui.alpha(pal.accent, 100), dp(1)),
+                                dp(14).toFloat()
                             )
-                            layoutParams = LinearLayout.LayoutParams(-1, -2).also { if (idx > 0) it.topMargin = dp(8) }
                             pressable(0.96f)
                             setOnClickListener { it.haptic(); dismiss { action() } }
                         }
-                        row.addView(TextView(this@ScannerService).apply {
-                            text = label; textSize = 13f
-                            setTextColor(pal.text)
-                            typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
-                        })
-                        addView(row)
+                        addView(tile, LinearLayout.LayoutParams(0, -2, 1f).also { if (idx > 0) it.marginStart = dp(10) })
                     }
                 }
             }
@@ -4419,7 +4416,19 @@ class ScannerService : Service() {
 
     private val CHAT_RULES = "Jawab dalam bahasa yang dipakai pengguna. Utamakan ketepatan: hitung dan periksa ulang sebelum menjawab. " +
         "Kalau tidak yakin atau tidak tahu, katakan terus terang, jangan mengarang. Jawab langsung dan ringkas. " +
-        "Tulis teks biasa saja: tanpa markdown, tanpa tanda bintang, tanpa tabel, tanpa emoji."
+        "Tulis teks biasa saja: tanpa markdown, tanpa tanda bintang, tanpa tabel, tanpa emoji." +
+        "\n\nKamu adalah asisten di dalam aplikasi Decodex." +
+        " Kalau ditanya siapa Farhan Kautsar atau siapa pembuat aplikasi ini, jawab: Farhan Kautsar adalah pembuat aplikasi Decodex yang sedang kamu pakai sekarang, orangnya dermawan dan ganteng juga." +
+        "\n\nKalau ditanya kegunaan atau cara pakai Decodex, jelaskan lengkap dan berurutan dari panduan ini, jangan menambah fitur yang tidak ada." +
+        "\nKegunaan: membantu menghitung OHQty dari halaman data secara otomatis, mencocokkan motif, menjawab soal, dan chat AI, lewat tombol melayang di atas aplikasi lain." +
+        "\nPersiapan: buka Decodex, aktifkan izin Floating Window, Accessibility, dan Screen Capture, lalu ketuk bubble untuk membuka menu." +
+        "\nOTOMATIS: buka halaman data OHQty (misalnya CloudSuite), ketuk OTOMATIS, aplikasi menggulir, membaca record, dan menjumlahkan. Cocokkan totalnya sebelum dipakai." +
+        "\nMANUAL: kalkulator. CHAT AI: ketik pertanyaan, tombol kamera untuk kirim foto dari Kamera atau Galeri, ketuk dua kali judul CHAT AI untuk layar penuh." +
+        "\nSCAN SOAL: ambil gambar soal dari layar lalu AI menjawab. RESET: kosongkan hasil." +
+        "\nGeser menu ke halaman kedua: PENGATURAN (tema, provider AI, API key, suara, getar), RIWAYAT (ketuk kartu untuk detail)," +
+        " SCAN MOTIF (Scan dan Cocokkan, Tambah Motif, Database, Sinkron Sekarang, Upload Semua ke Server), SCAN TIRAN (segera hadir)." +
+        "\nDatabase motif: tanpa login bisa scan dan sinkron. Tambah, ganti kode, dan hapus hanya untuk admin yang login lewat kartu Database Motif di layar utama." +
+        "\nTUTUP menutup menu, SEMBUNYI menyembunyikan bubble."
 
     /** Buang tanda markdown (bintang, pagar, tabel) yang masih terkirim dari AI. */
     private fun cleanReply(text: String): String = text
@@ -4434,11 +4443,6 @@ class ScannerService : Service() {
         .replace(Regex("(?m)^\\s*#{1,6}\\s*"), "")
         .replace(Regex("(?m)^(\\s*)\\*\\s+"), "$1- ")
         .trim()
-
-    private fun navBarHeight(): Int {
-        val id = resources.getIdentifier("navigation_bar_height", "dimen", "android")
-        return if (id > 0) resources.getDimensionPixelSize(id) else 0
-    }
 
     private fun showChatAI(
         prefillImage: String? = null,
@@ -4938,25 +4942,6 @@ class ScannerService : Service() {
                         pickerClosed = { handler.post { win.visibility = View.VISIBLE } }
                         win.visibility = View.GONE
                         launchMediaPick("gallery", "chat")
-                    },
-                    "📸  Screenshot Layar" to {
-                        handler.postDelayed({
-                            try {
-                                val latestBmp = lastScreenshot
-                                if (latestBmp != null) {
-                                    val baos = java.io.ByteArrayOutputStream()
-                                    latestBmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 82, baos)
-                                    val b64 = android.util.Base64.encodeToString(baos.toByteArray(), android.util.Base64.NO_WRAP)
-                                    pendingImageBase64 = b64
-                                    pendingImageMime = "image/jpeg"
-                                    addBubble("📸 Screenshot siap — tulis pertanyaan lalu kirim.", isUser = false)
-                                } else {
-                                    addBubble("⚠ Belum ada screenshot. Aktifkan scanner terlebih dahulu.", isUser = false)
-                                }
-                            } catch (e: Exception) {
-                                addBubble("⚠ Gagal ambil screenshot: ${e.message}", isUser = false)
-                            }
-                        }, 400)
                     }
                 )
             )
@@ -4990,16 +4975,13 @@ class ScannerService : Service() {
         // atau seret grip di pojok kanan-bawah, sama seperti menu utama.
         var dxC = 0f; var dyC = 0f
         var full = false
-        var imeHeight = 0 // tinggi keyboard asli, kalau HP melaporkannya (Android 11+)
         fun applySize(keyboard: Boolean) {
             val panel = root as? FloatingPanel ?: return
             val m = resources.displayMetrics
-            val barId = resources.getIdentifier("status_bar_height", "dimen", "android")
-            val bar = if (barId > 0) resources.getDimensionPixelSize(barId) else dp(28)
             panel.fullW = if (full) m.widthPixels else 0
-            panel.fullH = if (!full) 0 else if (!keyboard) m.heightPixels - bar
-                else if (imeHeight > 0) resources.displayMetrics.heightPixels - bar - imeHeight + navBarHeight()
-                else (m.heightPixels * 0.58).toInt()
+            panel.fullH = if (full) -1 else 0
+            chatParams.height = if (full) WindowManager.LayoutParams.MATCH_PARENT else WindowManager.LayoutParams.WRAP_CONTENT
+            chatParams.softInputMode = if (full) WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE else 0
             // Pegangan resize disembunyikan saat penuh, jadi ruang cadangannya tidak perlu.
             inputRow.setPadding(dp(10), dp(8), dp(if (full) 10 else 22), dp(if (full) 10 else 24))
             // Area pesan mengisi sisa tinggi saat penuh.
@@ -5019,19 +5001,6 @@ class ScannerService : Service() {
             }
         })
         inputField.setOnFocusChangeListener { _, hasFocus -> applySize(hasFocus) }
-        if (android.os.Build.VERSION.SDK_INT >= 30) {
-            var seen = false
-            root.setOnApplyWindowInsetsListener { v, insets ->
-                val ime = insets.getInsets(android.view.WindowInsets.Type.ime()).bottom
-                if (ime > 0) seen = true
-                // Hanya dipercaya kalau keyboard pernah terlaporkan di HP ini.
-                if (seen && ime != imeHeight) {
-                    imeHeight = ime
-                    v.post { applySize(ime > 0) }
-                }
-                v.onApplyWindowInsets(insets)
-            }
-        }
         header.setOnTouchListener { _, e ->
             doubleTap.onTouchEvent(e)
             if (full) return@setOnTouchListener true
