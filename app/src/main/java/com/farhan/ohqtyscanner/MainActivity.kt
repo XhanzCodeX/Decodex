@@ -133,6 +133,7 @@ class MainActivity : Activity() {
             }
         }, dp(10))
         add(buildStopButton(), dp(22))
+        add(buildDbLogin(), dp(14))
         add(buildFooter(), dp(36))
 
         setContentView(root)
@@ -658,7 +659,6 @@ class MainActivity : Activity() {
         else infoRow("Status", "Dalam pengerjaan")
         page.addView(info, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(18) })
         text("CONTACT DEVELOPER", 10f, p.accent, 18, true).letterSpacing = 0.18f
-        page.addView(buildDbLogin(), LinearLayout.LayoutParams(-1, dp(52)).also { it.topMargin = dp(12) })
         page.addView(buildContacts(), LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(8) })
         space()
 
