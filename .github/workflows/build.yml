@@ -61,7 +61,7 @@ jobs:
 
       # Link update di aplikasi mengarah ke Release terbaru.
       - name: Terbitkan Release
-        if: github.event_name == 'push' && github.ref == 'refs/heads/motif-embedding'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "v${{ github.run_number }}" app/build/outputs/apk/debug/*.apk --title "Versi ${{ github.run_number }}" --notes "Update aplikasi"
