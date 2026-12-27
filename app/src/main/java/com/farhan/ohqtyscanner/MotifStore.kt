@@ -263,7 +263,11 @@ object MotifStore {
         } catch (e: Exception) {
             // Tersimpan lokal tetap aman, tapi TIDAK ada di server — kalau HP ini
             // di-uninstall/reset tanpa backup lokal, motif ini akan hilang permanen.
-            setLastSyncError(ctx, "Upload gagal: ${e.message ?: "tidak diketahui"}")
+            setLastSyncError(
+                ctx,
+                if (DbAuth.email.isEmpty()) "Belum login. Login Database dulu, lalu tekan Upload Semua ke Server."
+                else "Upload gagal: ${e.message ?: "tidak diketahui"}"
+            )
         }
         return entry
     }

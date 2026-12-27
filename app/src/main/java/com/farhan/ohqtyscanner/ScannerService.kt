@@ -139,6 +139,7 @@ class ScannerService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        DbAuth.init(this)
         UpdateGate.refresh(this)
         menuTitle = prefs.getString("menu_title", "Decodex") ?: "Decodex"
         bubbleOpacity = prefs.getInt("bubble_opacity", 100).coerceIn(20, 100)
@@ -929,7 +930,11 @@ class ScannerService : Service() {
             val row4 = tileRow(
                 menuTile(IconView.Icon.CAPTURE, "SCAN MOTIF", "Tersinkron online", pal) { hideMenu(); showMotifPanel() },
                 menuTile(IconView.Icon.BOLT, "SCAN TIRAN", "Coming soon", pal) {
-                    showThemedInfo(title = "Scan Tiran", message = "Fitur ini segera hadir (coming soon).", icon = IconView.Icon.BOLT)
+                    themedDialogWindow(
+                        title = "Scan Tiran", icon = IconView.Icon.BOLT, widthDp = 240,
+                        message = "COMING SOON\nFitur ini segera hadir.",
+                        actions = listOf(DialogAction("Mengerti", style = 1))
+                    )
                 }
             )
             row4.layoutParams = (row4.layoutParams as LinearLayout.LayoutParams).also { it.topMargin = dp(8) }
@@ -3127,9 +3132,9 @@ class ScannerService : Service() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(18), dp(18), dp(18), dp(14))
             background = Ui.grad(
-                intArrayOf(Ui.alpha(Ui.mix(pal.bg, pal.surfaceHi, 0.65f), 250), Ui.alpha(pal.bgDeep, 253)),
+                intArrayOf(Ui.mix(pal.bg, pal.surfaceHi, 0.65f), pal.bgDeep),
                 GradientDrawable.Orientation.TOP_BOTTOM, dp(20).toFloat(),
-                Ui.alpha(accent, 90), dp(1)
+                Ui.alpha(accent, 140), dp(1)
             )
         }
 
@@ -3140,8 +3145,9 @@ class ScannerService : Service() {
         val iconBox = FrameLayout(this).apply {
             background = Ui.grad(intArrayOf(accent, pal.accent2), GradientDrawable.Orientation.TL_BR, dp(28).toFloat())
         }
-        iconBox.addView(IconView(this, icon, pal.onAccent, 2.6f), FrameLayout.LayoutParams(dp(26), dp(26), Gravity.CENTER))
-        headerRow.addView(iconBox, LinearLayout.LayoutParams(dp(56), dp(56)))
+        iconBox.addView(IconView(this, icon, pal.onAccent, 2.6f), FrameLayout.LayoutParams(dp(if (widthDp < 280) 20 else 26), dp(if (widthDp < 280) 20 else 26), Gravity.CENTER))
+        val iconSize = if (widthDp < 280) 42 else 56
+        headerRow.addView(iconBox, LinearLayout.LayoutParams(dp(iconSize), dp(iconSize)))
         headerRow.addView(TextView(this).apply {
             text = title; textSize = 14.5f
             setTextColor(pal.text)
@@ -3200,10 +3206,10 @@ class ScannerService : Service() {
             actions.forEachIndexed { i, act ->
                 val col = if (act.style == 2) Color.rgb(255, 92, 110) else accent
                 val b = TextView(this).apply {
-                    text = act.label; textSize = 12.5f; gravity = Gravity.CENTER
-                    letterSpacing = .05f
+                    text = act.label; textSize = 11.5f; gravity = Gravity.CENTER
+                    maxLines = 1
                     typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
-                    setPadding(dp(16), dp(10), dp(16), dp(10))
+                    setPadding(dp(3), 0, dp(3), 0)
                     isClickable = true; isFocusable = true
                     when (act.style) {
                         1 -> {
@@ -3219,9 +3225,9 @@ class ScannerService : Service() {
                                 dp(12).toFloat())
                         }
                         else -> {
-                            setTextColor(Ui.alpha(pal.text, 185))
-                            background = Ui.ripple(Ui.alpha(pal.text, 40),
-                                Ui.rect(Ui.alpha(pal.text, 12), dp(12).toFloat(), Ui.alpha(pal.text, 25), dp(1)),
+                            setTextColor(accent)
+                            background = Ui.ripple(Ui.alpha(accent, 55),
+                                Ui.rect(Ui.alpha(accent, 30), dp(12).toFloat(), Ui.alpha(accent, 140), dp(1)),
                                 dp(12).toFloat())
                         }
                     }
@@ -4246,8 +4252,11 @@ class ScannerService : Service() {
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(8), dp(8), dp(12), dp(8))
-                background = Ui.rect(Ui.alpha(pal.text, 12), dp(14).toFloat(), Ui.alpha(pal.accent, 45), dp(1))
+                setPadding(dp(10), dp(10), dp(12), dp(10))
+                background = Ui.grad(
+                    intArrayOf(Ui.mix(pal.surfaceHi, pal.accent, 0.14f), pal.surface),
+                    GradientDrawable.Orientation.LEFT_RIGHT, dp(16).toFloat(), Ui.alpha(pal.accent, 110), dp(1)
+                )
                 isClickable = true
             }
             row.addView(motifThumb(first, dp(56)), LinearLayout.LayoutParams(dp(56), dp(56)))
@@ -4259,10 +4268,11 @@ class ScannerService : Service() {
             })
             col.addView(TextView(this).apply {
                 text = "${entries.size} foto  •  ${sdf.format(java.util.Date(entries.maxOf { it.addedAt }))}"
-                textSize = 10.5f
-                setTextColor(Ui.alpha(pal.text, 140))
-                setPadding(0, dp(3), 0, 0)
-            })
+                textSize = 10f
+                setTextColor(pal.accent)
+                background = Ui.rect(Ui.alpha(pal.accent, 28), dp(9).toFloat())
+                setPadding(dp(8), dp(3), dp(8), dp(3))
+            }, LinearLayout.LayoutParams(-2, -2).also { it.topMargin = dp(5) })
             row.addView(col, LinearLayout.LayoutParams(0, -2, 1f).also { it.marginStart = dp(12) })
             row.addView(IconView(this, IconView.Icon.CHEVRON, Ui.alpha(pal.accent, 200), 2.2f),
                 LinearLayout.LayoutParams(dp(14), dp(14)))
@@ -4374,7 +4384,13 @@ class ScannerService : Service() {
                         }
                         handler.post {
                             showMotifCodeDialog(code) // kembali ke daftar kalau fotonya sudah habis
-                            error?.let { showThemedInfo(title = "⚠ Server", message = it, icon = IconView.Icon.BOLT) }
+                            val failed = error
+                            if (failed != null) showThemedInfo(title = "⚠ Server", message = failed, icon = IconView.Icon.BOLT)
+                            else themedDialogWindow(
+                                title = "Berhasil", icon = IconView.Icon.CHECK, widthDp = 250,
+                                message = "Motif telah dihapus",
+                                actions = listOf(DialogAction("OK", style = 1))
+                            )
                         }
                     }
                 })
