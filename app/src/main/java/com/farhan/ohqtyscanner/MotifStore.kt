@@ -93,20 +93,21 @@ object MotifStore {
     private const val ASSET_DIR = "motifs"
     private const val ASSET_MANIFEST = "motifs/motifs.json"
     // ── Konfigurasi server Supabase (project milik pemilik app) ──────────
-    private const val SUPABASE_URL = "https://znenlxwxpzvqlbkwffji.supabase.co"
-    private const val SUPABASE_KEY = "sb_publishable_jSOq7NOeLHLqFKKpulRhpA_wQ7Wmogf"
+    internal const val SUPABASE_URL = "https://znenlxwxpzvqlbkwffji.supabase.co"
+    internal const val SUPABASE_KEY = "sb_publishable_jSOq7NOeLHLqFKKpulRhpA_wQ7Wmogf"
     private const val BUCKET = "motif-photos"
 
     private val lock = Any() // jaga baca-ubah-simpan database dari thread berbeda
 
     private val syncLock = Any()
     private val http = OkHttpClient.Builder()
+        .addInterceptor(DbAuth)
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
         .build()
 
-    private fun prefs(ctx: Context) = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+    private fun prefs(ctx: Context) = run { DbAuth.init(ctx); ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE) }
     private fun photosDir(ctx: Context) = File(ctx.filesDir, "motifs").apply { mkdirs() }
 
     fun loadAll(ctx: Context): List<MotifEntry> {

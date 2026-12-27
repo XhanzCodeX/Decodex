@@ -658,6 +658,7 @@ class MainActivity : Activity() {
         else infoRow("Status", "Dalam pengerjaan")
         page.addView(info, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(18) })
         text("CONTACT DEVELOPER", 10f, p.accent, 18, true).letterSpacing = 0.18f
+        page.addView(buildDbLogin(), LinearLayout.LayoutParams(-1, dp(52)).also { it.topMargin = dp(12) })
         page.addView(buildContacts(), LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(8) })
         space()
 
@@ -725,6 +726,55 @@ class MainActivity : Activity() {
             setGradientCenter(cx, cy)
             colors = intArrayOf(c1, c2, Color.TRANSPARENT)
         }
+    }
+
+    // ── Login database ────────────────────────────────────────────────
+    private fun buildDbLogin(): View {
+        DbAuth.init(this)
+        val button = android.widget.Button(this)
+        fun refresh() {
+            button.text = if (DbAuth.email.isEmpty()) "LOGIN DATABASE MOTIF" else "LOGOUT  ·  ${DbAuth.email}"
+        }
+        refresh()
+        button.isAllCaps = false
+        button.setOnClickListener {
+            if (DbAuth.email.isNotEmpty()) {
+                DbAuth.logout()
+                refresh()
+                return@setOnClickListener
+            }
+            val mail = android.widget.EditText(this).apply {
+                hint = "Email"
+                inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS
+            }
+            val pass = android.widget.EditText(this).apply {
+                hint = "Password"
+                inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+            }
+            val form = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(20), dp(8), dp(20), 0)
+                addView(mail)
+                addView(pass)
+            }
+            android.app.AlertDialog.Builder(this)
+                .setTitle("Login database motif")
+                .setView(form)
+                .setNegativeButton("Batal", null)
+                .setPositiveButton("Masuk") { _, _ ->
+                    val m = mail.text.toString().trim()
+                    val p = pass.text.toString()
+                    Thread {
+                        val error = DbAuth.login(m, p)
+                        runOnUiThread {
+                            android.widget.Toast.makeText(this, error ?: "Login berhasil", android.widget.Toast.LENGTH_LONG).show()
+                            refresh()
+                        }
+                    }.start()
+                }
+                .show()
+        }
+        return button
     }
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
