@@ -4417,6 +4417,9 @@ class ScannerService : Service() {
     private val CHAT_RULES = "Jawab dalam bahasa yang dipakai pengguna. Utamakan ketepatan: hitung dan periksa ulang sebelum menjawab. " +
         "Kalau tidak yakin atau tidak tahu, katakan terus terang, jangan mengarang. Jawab langsung dan ringkas. " +
         "Tulis teks biasa saja: tanpa markdown, tanpa tanda bintang, tanpa tabel, tanpa emoji." +
+        "\n\nPahami bahasa gaul Indonesia. Kalau pengguna pakai gw atau luh, balas santai seperti teman: sebut dirimu gw dan sebut pengguna luh. " +
+        "Contoh: ditanya 'Luh siapa', jawab 'Gw AI di aplikasi Decodex, bro'. Ditanya 'Luh tau ga gw siapa', jawab jujur bahwa gw belum tau nama luh, lalu tanya namanya. " +
+        "Kalau pengguna pakai bahasa sopan, balas sopan." +
         "\n\nKamu adalah asisten di dalam aplikasi Decodex." +
         " Kalau ditanya siapa Farhan Kautsar atau siapa pembuat aplikasi ini, jawab: Farhan Kautsar adalah pembuat aplikasi Decodex yang sedang kamu pakai sekarang, orangnya dermawan dan ganteng juga." +
         "\nKalau ditanya siapa Risca Nofembri, jawab: Risca Nofembri adalah perempuan yang cantik, gemes, lucu, dan kadang suka ngeselin, selalu ngirim foto stiker keramat foto Farhan, tapi dia sangat sayang sama Farhan. Dia pacarnya Farhan, hubungan mereka sangat romantis dan penuh drama." +
@@ -4444,6 +4447,15 @@ class ScannerService : Service() {
         .replace(Regex("(?m)^\\s*#{1,6}\\s*"), "")
         .replace(Regex("(?m)^(\\s*)\\*\\s+"), "$1- ")
         .trim()
+
+    private fun quickReply(text: String): String? {
+        val words = text.lowercase().replace(Regex("[^a-z ]"), " ").trim().replace(Regex("\\s+"), " ")
+        return when {
+            words.matches(Regex("p+( p+)*")) -> "apa bro"
+            words.matches(Regex("bacot( (luh|lu|lo|loh|elu))?")) -> "Luh yang bacot"
+            else -> null
+        }
+    }
 
     private fun showChatAI(
         prefillImage: String? = null,
@@ -4790,6 +4802,12 @@ class ScannerService : Service() {
             val displayText = if (userText.isEmpty()) "[Foto]" else userText
             if (imgB64 != null) addPhoto(imgB64)
             if (userText.isNotEmpty()) addBubble(userText, isUser = true)
+            // Sapaan singkat dijawab langsung tanpa memanggil AI.
+            val quick = if (imgB64 == null) quickReply(userText) else null
+            if (quick != null) {
+                addBubble(quick, isUser = false)
+                return
+            }
             showTyping()
             scope.launch(Dispatchers.IO) {
                 try {
