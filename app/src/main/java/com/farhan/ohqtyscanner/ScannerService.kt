@@ -4419,6 +4419,7 @@ class ScannerService : Service() {
         "Tulis teks biasa saja: tanpa markdown, tanpa tanda bintang, tanpa tabel, tanpa emoji." +
         "\n\nKamu adalah asisten di dalam aplikasi Decodex." +
         " Kalau ditanya siapa Farhan Kautsar atau siapa pembuat aplikasi ini, jawab: Farhan Kautsar adalah pembuat aplikasi Decodex yang sedang kamu pakai sekarang, orangnya dermawan dan ganteng juga." +
+        "\nKalau ditanya siapa Risca Nofembri, jawab: Risca Nofembri adalah perempuan yang cantik, gemes, lucu, dan kadang suka ngeselin, selalu ngirim foto stiker keramat foto Farhan, tapi dia sangat sayang sama Farhan. Dia pacarnya Farhan, hubungan mereka sangat romantis dan penuh drama." +
         "\n\nKalau ditanya kegunaan atau cara pakai Decodex, jelaskan lengkap dan berurutan dari panduan ini, jangan menambah fitur yang tidak ada." +
         "\nKegunaan: membantu menghitung OHQty dari halaman data secara otomatis, mencocokkan motif, menjawab soal, dan chat AI, lewat tombol melayang di atas aplikasi lain." +
         "\nPersiapan: buka Decodex, aktifkan izin Floating Window, Accessibility, dan Screen Capture, lalu ketuk bubble untuk membuka menu." +
@@ -4688,7 +4689,15 @@ class ScannerService : Service() {
         })
 
         // Input field
-        val inputField = EditText(ContextThemeWrapper(this, android.R.style.Theme_DeviceDefault)).apply {
+        val inputField = object : EditText(ContextThemeWrapper(this, android.R.style.Theme_DeviceDefault)) {
+            override fun onKeyPreIme(keyCode: Int, event: android.view.KeyEvent): Boolean {
+                // Keyboard ditutup pakai tombol kembali: lepas fokus supaya panel penuh lagi.
+                if (keyCode == android.view.KeyEvent.KEYCODE_BACK && event.action == android.view.KeyEvent.ACTION_UP) {
+                    post { clearFocus() }
+                }
+                return super.onKeyPreIme(keyCode, event)
+            }
+        }.apply {
             hint = "Tulis pesan…"; textSize = 13.5f
             setTextColor(pal.text)
             setHintTextColor(Ui.alpha(pal.text, 55))
@@ -4703,6 +4712,7 @@ class ScannerService : Service() {
             if (prefillText.isNotEmpty()) { setText(prefillText); setSelection(prefillText.length) }
         }
         inputRow.addView(inputField)
+        content.isFocusableInTouchMode = true // penampung fokus saat keyboard ditutup
 
         // Tombol kirim
         val sendBtn = FrameLayout(this).apply {
@@ -4715,6 +4725,34 @@ class ScannerService : Service() {
         inputRow.addView(sendBtn, LinearLayout.LayoutParams(dp(46), dp(46)).also {
             it.bottomMargin = dp(1)
         })
+        val previewImg = android.widget.ImageView(this).apply {
+            scaleType = android.widget.ImageView.ScaleType.CENTER_CROP
+            background = Ui.rect(Ui.alpha(accent, 40), dp(10).toFloat(), Ui.alpha(accent, 150), dp(1))
+            setPadding(dp(2), dp(2), dp(2), dp(2))
+        }
+        val previewRemove = TextView(this).apply {
+            text = "✕"; textSize = 13f; gravity = Gravity.CENTER
+            setTextColor(pal.text)
+            background = Ui.rect(Ui.alpha(pal.surfaceHi, 230), dp(14).toFloat(), Ui.alpha(accent, 90), dp(1))
+        }
+        val previewRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(10), dp(8), dp(10), 0)
+            background = Ui.rect(Ui.alpha(pal.bgDeep, 230), 0f)
+            visibility = View.GONE
+            addView(previewImg, LinearLayout.LayoutParams(dp(60), dp(60)))
+            addView(previewRemove, LinearLayout.LayoutParams(dp(28), dp(28)).also { it.marginStart = dp(6) })
+        }
+        fun showPreview(b64: String?) {
+            val bytes = b64?.let { try { android.util.Base64.decode(it, android.util.Base64.DEFAULT) } catch (_: Exception) { null } }
+            val bmp = bytes?.let { android.graphics.BitmapFactory.decodeByteArray(it, 0, it.size) }
+            if (bmp == null) { previewRow.visibility = View.GONE; return }
+            previewImg.setImageBitmap(bmp)
+            previewImg.setOnClickListener { showPhotoZoom(bmp, "Foto") }
+            previewRow.visibility = View.VISIBLE
+        }
+        previewRemove.setOnClickListener { pendingImageBase64 = null; showPreview(null) }
+        content.addView(previewRow)
         content.addView(inputRow)
 
         // ── Logika kirim pesan ───────────────────────────────────────
@@ -4733,6 +4771,7 @@ class ScannerService : Service() {
                     setPadding(dp(3), dp(3), dp(3), dp(3))
                     background = Ui.rect(Ui.alpha(accent, 40), dp(14).toFloat(), Ui.alpha(accent, 140), dp(1))
                 }
+                photo.setOnClickListener { showPhotoZoom(bmp, "Foto") }
                 chatBox.addView(photo, LinearLayout.LayoutParams(-2, -2).apply {
                     gravity = Gravity.END; topMargin = dp(6)
                 })
@@ -4747,6 +4786,7 @@ class ScannerService : Service() {
             if (userText.isEmpty() && imgB64 == null) return
             inputField.text.clear()
             pendingImageBase64 = null
+            showPreview(null)
             val displayText = if (userText.isEmpty()) "[Foto]" else userText
             if (imgB64 != null) addPhoto(imgB64)
             if (userText.isNotEmpty()) addBubble(userText, isUser = true)
@@ -4922,7 +4962,7 @@ class ScannerService : Service() {
                             bmp.compress(Bitmap.CompressFormat.JPEG, 85, out)
                             pendingImageBase64 = android.util.Base64.encodeToString(out.toByteArray(), android.util.Base64.NO_WRAP)
                             pendingImageMime = "image/jpeg"
-                            addBubble("📎 Foto siap. Tulis pertanyaan lalu kirim.", isUser = false)
+                            showPreview(pendingImageBase64)
                         }
                         // Panel disembunyikan supaya tidak menutupi kamera/galeri.
                         pickerClosed = { handler.post { win.visibility = View.VISIBLE } }
@@ -4936,7 +4976,7 @@ class ScannerService : Service() {
                             bmp.compress(Bitmap.CompressFormat.JPEG, 85, out)
                             pendingImageBase64 = android.util.Base64.encodeToString(out.toByteArray(), android.util.Base64.NO_WRAP)
                             pendingImageMime = "image/jpeg"
-                            addBubble("📎 Foto siap. Tulis pertanyaan lalu kirim.", isUser = false)
+                            showPreview(pendingImageBase64)
                         }
                         // Panel disembunyikan supaya tidak menutupi kamera/galeri.
                         pickerClosed = { handler.post { win.visibility = View.VISIBLE } }
@@ -4979,9 +5019,13 @@ class ScannerService : Service() {
             val panel = root as? FloatingPanel ?: return
             val m = resources.displayMetrics
             panel.fullW = if (full) m.widthPixels else 0
-            panel.fullH = if (full) -1 else 0
-            chatParams.height = if (full) WindowManager.LayoutParams.MATCH_PARENT else WindowManager.LayoutParams.WRAP_CONTENT
-            chatParams.softInputMode = if (full) WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE else 0
+            val barId = resources.getIdentifier("status_bar_height", "dimen", "android")
+            val bar = if (barId > 0) resources.getDimensionPixelSize(barId) else dp(28)
+            // Saat mengetik, panel berhenti di 61% layar supaya kotak ketik pasti di atas keyboard.
+            panel.fullH = if (!full) 0 else if (keyboard) (realScreen().y * 0.61f).toInt() - bar else -1
+            chatParams.height = if (full && !keyboard) WindowManager.LayoutParams.MATCH_PARENT
+                else WindowManager.LayoutParams.WRAP_CONTENT
+            chatParams.softInputMode = if (full) WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING else 0
             // Pegangan resize disembunyikan saat penuh, jadi ruang cadangannya tidak perlu.
             inputRow.setPadding(dp(10), dp(8), dp(if (full) 10 else 22), dp(if (full) 10 else 24))
             // Area pesan mengisi sisa tinggi saat penuh.
@@ -5041,8 +5085,9 @@ class ScannerService : Service() {
         val greeting = if (API_KEY.isBlank())
             "⚠ API Key belum diisi!\n\nBuka Pengaturan → pilih provider → isi API Key → SIMPAN."
         else
-            "Halo! Saya AI dari $provName.\nAda yang bisa saya bantu seputar scan atau lainnya? 😊"
+            "Halo! Saya AI dari $provName.\nAda yang bisa saya bantu seputar aplikasi Decodex ini atau ada yang lainnya? Tanyakan saja 😎"
         addBubble(greeting, isUser = false)
+        showPreview(prefillImage)
         if (prefillImage != null) {
             addBubble("📷 Foto motif siap dianalisis — edit pertanyaannya kalau perlu, lalu tekan kirim.", isUser = false)
         }
