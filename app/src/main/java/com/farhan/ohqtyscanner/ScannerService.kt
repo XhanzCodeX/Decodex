@@ -4416,6 +4416,24 @@ class ScannerService : Service() {
         }
     }
 
+    private val CHAT_RULES = "Jawab dalam bahasa yang dipakai pengguna. Utamakan ketepatan: hitung dan periksa ulang sebelum menjawab. " +
+        "Kalau tidak yakin atau tidak tahu, katakan terus terang, jangan mengarang. Jawab langsung dan ringkas. " +
+        "Tulis teks biasa saja: tanpa markdown, tanpa tanda bintang, tanpa tabel, tanpa emoji."
+
+    /** Buang tanda markdown (bintang, pagar, tabel) yang masih terkirim dari AI. */
+    private fun cleanReply(text: String): String = text
+        .replace(Regex("(?s)<think>.*?</think>"), "")
+        .replace(Regex("(?m)^\\s*\\|?[\\s:|-]*-{3,}[\\s:|-]*$\\n?"), "")
+        .replace(Regex("(?m)^\\s*\\|(.*)\\|\\s*$")) { m ->
+            m.groupValues[1].split('|').joinToString(": ") { it.trim() }
+        }
+        .replace("**", "")
+        .replace("__", "")
+        .replace("`", "")
+        .replace(Regex("(?m)^\\s*#{1,6}\\s*"), "")
+        .replace(Regex("(?m)^(\\s*)\\*\\s+"), "$1- ")
+        .trim()
+
     private fun showChatAI(
         prefillImage: String? = null,
         prefillImageMime: String = "image/jpeg",
@@ -4531,7 +4549,8 @@ class ScannerService : Service() {
         content.addView(scrollView)
 
         // Helper: tambah bubble chat
-        fun addBubble(text: String, isUser: Boolean) {
+        fun addBubble(raw: String, isUser: Boolean) {
+            val text = if (isUser) raw else cleanReply(raw)
             handler.post {
                 // Avatar / label kecil di atas bubble AI
                 if (!isUser) {
@@ -4637,7 +4656,8 @@ class ScannerService : Service() {
         val inputRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.BOTTOM
-            setPadding(dp(10), dp(8), dp(10), dp(10))
+            // Ruang bawah/kanan supaya tombol kirim tidak tertimpa pegangan resize di pojok.
+            setPadding(dp(10), dp(8), dp(22), dp(24))
             background = Ui.rect(Ui.alpha(pal.bgDeep, 230), 0f)
         }
 
@@ -4682,12 +4702,34 @@ class ScannerService : Service() {
         }
         sendBtn.addView(IconView(this, IconView.Icon.CHEVRON, pal.onAccent, 2.7f),
             FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER))
-        inputRow.addView(sendBtn, LinearLayout.LayoutParams(dp(42), dp(42)).also {
+        inputRow.addView(sendBtn, LinearLayout.LayoutParams(dp(46), dp(46)).also {
             it.bottomMargin = dp(1)
         })
         content.addView(inputRow)
 
         // ── Logika kirim pesan ───────────────────────────────────────
+        fun addPhoto(b64: String) {
+            val bytes = try { android.util.Base64.decode(b64, android.util.Base64.DEFAULT) } catch (_: Exception) { return }
+            val opts = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+            opts.inSampleSize = (maxOf(opts.outWidth, opts.outHeight) / 600).coerceAtLeast(1)
+            opts.inJustDecodeBounds = false
+            val bmp = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return
+            handler.post {
+                val photo = android.widget.ImageView(this@ScannerService).apply {
+                    setImageBitmap(bmp)
+                    adjustViewBounds = true
+                    maxWidth = dp(200); maxHeight = dp(220)
+                    setPadding(dp(3), dp(3), dp(3), dp(3))
+                    background = Ui.rect(Ui.alpha(accent, 40), dp(14).toFloat(), Ui.alpha(accent, 140), dp(1))
+                }
+                chatBox.addView(photo, LinearLayout.LayoutParams(-2, -2).apply {
+                    gravity = Gravity.END; topMargin = dp(6)
+                })
+                scrollView.post { scrollView.fullScroll(View.FOCUS_DOWN) }
+            }
+        }
+
         fun sendMessage() {
             val userText = inputField.text.toString().trim()
             val imgB64 = pendingImageBase64
@@ -4696,7 +4738,8 @@ class ScannerService : Service() {
             inputField.text.clear()
             pendingImageBase64 = null
             val displayText = if (userText.isEmpty()) "[Foto]" else userText
-            addBubble(displayText, isUser = true)
+            if (imgB64 != null) addPhoto(imgB64)
+            if (userText.isNotEmpty()) addBubble(userText, isUser = true)
             showTyping()
             scope.launch(Dispatchers.IO) {
                 try {
@@ -4734,7 +4777,10 @@ class ScannerService : Service() {
                                     .put("parts", org.json.JSONArray().put(org.json.JSONObject().put("text", msg.getString("content")))))
                             }
                             contents.put(org.json.JSONObject().put("role", "user").put("parts", parts))
-                            val body = org.json.JSONObject().put("contents", contents).toString()
+                            val body = org.json.JSONObject().put("contents", contents)
+                                .put("systemInstruction", org.json.JSONObject().put(
+                                    "parts", org.json.JSONArray().put(org.json.JSONObject().put("text", CHAT_RULES))))
+                                .toString()
                             val req = Request.Builder()
                                 .url(API_URL)
                                 .header("content-type", "application/json")
@@ -4773,6 +4819,7 @@ class ScannerService : Service() {
                             val body = org.json.JSONObject()
                                 .put("model", API_MODEL)
                                 .put("max_tokens", 1024)
+                                .put("system", CHAT_RULES)
                                 .put("messages", messagesArr).toString()
                             val req = Request.Builder()
                                 .url(API_URL)
@@ -4795,10 +4842,11 @@ class ScannerService : Service() {
 
                         else -> {
                             val messagesArr = org.json.JSONArray()
+                            messagesArr.put(org.json.JSONObject().put("role", "system").put("content", CHAT_RULES))
                             history.forEach { messagesArr.put(it) }
                             val userContent: Any = if (imgB64 != null) {
                                 val contentArr = org.json.JSONArray()
-                                if (userText.isNotEmpty()) contentArr.put(org.json.JSONObject().put("type", "text").put("text", userText))
+                                contentArr.put(org.json.JSONObject().put("type", "text").put("text", userText.ifEmpty { "Jelaskan isi foto ini." }))
                                 contentArr.put(org.json.JSONObject()
                                     .put("type", "image_url")
                                     .put("image_url", org.json.JSONObject()
@@ -4806,10 +4854,15 @@ class ScannerService : Service() {
                                 contentArr
                             } else { displayText }
                             messagesArr.put(org.json.JSONObject().put("role", "user").put("content", userContent))
+                            val groq = API_URL.contains("api.groq.com")
+                            // Model Groq yang lebih besar dipakai supaya jawaban lebih teliti.
                             val body = org.json.JSONObject()
-                                .put("model", API_MODEL)
-                                .put("max_tokens", 1024)
-                                .put("messages", messagesArr).toString()
+                                .put("model", if (groq && imgB64 != null) "qwen/qwen3.8-27b"
+                                    else if (groq && API_MODEL == "openai/gpt-oss-20b") "openai/gpt-oss-120b" else API_MODEL)
+                                .put("max_tokens", if (groq) 2048 else 1024)
+                                .put("messages", messagesArr)
+                                .apply { if (groq) put("temperature", 0.2) }
+                                .toString()
                             val reqBuilder = Request.Builder()
                                 .url(API_URL)
                                 .header("Authorization", "Bearer $API_KEY")
@@ -4926,18 +4979,38 @@ class ScannerService : Service() {
         val chatYNormal = (dm.heightPixels * 0.07).toInt()
         val chatScrollCapNormal = (dm.heightPixels * 0.42).toInt()
         val chatScrollCapFocused = (dm.heightPixels * 0.22).toInt()
-        inputField.setOnFocusChangeListener { _, hasFocus ->
-            chatScrollCapPx = if (hasFocus) chatScrollCapFocused else chatScrollCapNormal
-            chatParams.y = if (hasFocus) dp(8) else chatYNormal
-            scrollView.requestLayout()
-            root.requestLayout()
-            try { wm.updateViewLayout(root, chatParams) } catch (_: Exception) {}
-        }
 
         // Drag header (geser posisi panel) — resize lebar/tinggi pakai pinch
         // atau seret grip di pojok kanan-bawah, sama seperti menu utama.
         var dxC = 0f; var dyC = 0f
+        var full = false
+        fun applySize(keyboard: Boolean) {
+            val panel = root as? FloatingPanel ?: return
+            val m = resources.displayMetrics
+            val barId = resources.getIdentifier("status_bar_height", "dimen", "android")
+            val bar = if (barId > 0) resources.getDimensionPixelSize(barId) else dp(28)
+            panel.fullW = if (full) m.widthPixels else 0
+            panel.fullH = if (!full) 0 else if (keyboard) (m.heightPixels * 0.55).toInt() else m.heightPixels - bar
+            // Area pesan mengisi sisa tinggi saat penuh.
+            scrollView.layoutParams = if (full) LinearLayout.LayoutParams(-1, 0, 1f) else LinearLayout.LayoutParams(-1, -2)
+            chatScrollCapPx = if (full) m.heightPixels else if (keyboard) chatScrollCapFocused else chatScrollCapNormal
+            chatParams.x = if (full) 0 else (m.widthPixels * 0.035).toInt()
+            chatParams.y = if (full) 0 else if (keyboard) dp(8) else chatYNormal
+            panel.requestLayout()
+            try { wm.updateViewLayout(root, chatParams) } catch (_: Exception) {}
+        }
+        val doubleTap = android.view.GestureDetector(this, object : android.view.GestureDetector.SimpleOnGestureListener() {
+            override fun onDown(e: MotionEvent) = true
+            override fun onDoubleTap(e: MotionEvent): Boolean {
+                full = !full
+                applySize(inputField.hasFocus())
+                return true
+            }
+        })
+        inputField.setOnFocusChangeListener { _, hasFocus -> applySize(hasFocus) }
         header.setOnTouchListener { _, e ->
+            doubleTap.onTouchEvent(e)
+            if (full) return@setOnTouchListener true
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> { dxC = chatParams.x - e.rawX; dyC = chatParams.y - e.rawY }
                 MotionEvent.ACTION_MOVE -> {

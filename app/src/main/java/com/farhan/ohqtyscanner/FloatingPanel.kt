@@ -96,6 +96,10 @@ class FloatingPanel(
         }
     }
 
+    /** Kalau diisi, panel memakai ukuran ini persis (mode layar penuh), tanpa skala. */
+    var fullW = 0
+    var fullH = 0
+
     fun scaledWidth() = (baseWidthPx * panelScale).toInt()
     fun scaledHeight() = (content.measuredHeight * panelScale).toInt()
 
@@ -106,6 +110,14 @@ class FloatingPanel(
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        if (fullW > 0) {
+            fun exact(v: Int) = MeasureSpec.makeMeasureSpec(v, MeasureSpec.EXACTLY)
+            content.measure(exact(fullW), exact(fullH))
+            rain.measure(exact(fullW), exact(fullH))
+            grip.measure(exact(gripSize), exact(gripSize))
+            setMeasuredDimension(fullW, fullH)
+            return
+        }
         content.measure(MeasureSpec.makeMeasureSpec(baseWidthPx, MeasureSpec.EXACTLY),
             MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
         val w = (baseWidthPx * panelScale).toInt()
@@ -122,7 +134,9 @@ class FloatingPanel(
         rain.layout(0, 0, w, h)
         content.layout(0, 0, content.measuredWidth, content.measuredHeight)
         content.pivotX = 0f; content.pivotY = 0f
-        content.scaleX = panelScale; content.scaleY = panelScale
+        val s = if (fullW > 0) 1f else panelScale
+        content.scaleX = s; content.scaleY = s
+        grip.visibility = if (fullW > 0) android.view.View.GONE else android.view.View.VISIBLE
         grip.layout(w - gripSize, h - gripSize, w, h)
     }
 
