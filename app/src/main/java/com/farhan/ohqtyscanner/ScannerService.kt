@@ -1676,8 +1676,9 @@ class ScannerService : Service() {
     private fun cappedScrollView(maxHeightProvider: () -> Int): ScrollView =
         object : ScrollView(this) {
             override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-                val capped = MeasureSpec.makeMeasureSpec(maxHeightProvider(), MeasureSpec.AT_MOST)
-                super.onMeasure(widthMeasureSpec, capped)
+                val spec = if (MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.EXACTLY) heightMeasureSpec
+                    else MeasureSpec.makeMeasureSpec(maxHeightProvider(), MeasureSpec.AT_MOST)
+                super.onMeasure(widthMeasureSpec, spec)
             }
         }.apply {
             isVerticalScrollBarEnabled = false
@@ -4434,6 +4435,11 @@ class ScannerService : Service() {
         .replace(Regex("(?m)^(\\s*)\\*\\s+"), "$1- ")
         .trim()
 
+    private fun navBarHeight(): Int {
+        val id = resources.getIdentifier("navigation_bar_height", "dimen", "android")
+        return if (id > 0) resources.getDimensionPixelSize(id) else 0
+    }
+
     private fun showChatAI(
         prefillImage: String? = null,
         prefillImageMime: String = "image/jpeg",
@@ -4984,13 +4990,18 @@ class ScannerService : Service() {
         // atau seret grip di pojok kanan-bawah, sama seperti menu utama.
         var dxC = 0f; var dyC = 0f
         var full = false
+        var imeHeight = 0 // tinggi keyboard asli, kalau HP melaporkannya (Android 11+)
         fun applySize(keyboard: Boolean) {
             val panel = root as? FloatingPanel ?: return
             val m = resources.displayMetrics
             val barId = resources.getIdentifier("status_bar_height", "dimen", "android")
             val bar = if (barId > 0) resources.getDimensionPixelSize(barId) else dp(28)
             panel.fullW = if (full) m.widthPixels else 0
-            panel.fullH = if (!full) 0 else if (keyboard) (m.heightPixels * 0.55).toInt() else m.heightPixels - bar
+            panel.fullH = if (!full) 0 else if (!keyboard) m.heightPixels - bar
+                else if (imeHeight > 0) resources.displayMetrics.heightPixels - bar - imeHeight + navBarHeight()
+                else (m.heightPixels * 0.58).toInt()
+            // Pegangan resize disembunyikan saat penuh, jadi ruang cadangannya tidak perlu.
+            inputRow.setPadding(dp(10), dp(8), dp(if (full) 10 else 22), dp(if (full) 10 else 24))
             // Area pesan mengisi sisa tinggi saat penuh.
             scrollView.layoutParams = if (full) LinearLayout.LayoutParams(-1, 0, 1f) else LinearLayout.LayoutParams(-1, -2)
             chatScrollCapPx = if (full) m.heightPixels else if (keyboard) chatScrollCapFocused else chatScrollCapNormal
@@ -5008,6 +5019,19 @@ class ScannerService : Service() {
             }
         })
         inputField.setOnFocusChangeListener { _, hasFocus -> applySize(hasFocus) }
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            var seen = false
+            root.setOnApplyWindowInsetsListener { v, insets ->
+                val ime = insets.getInsets(android.view.WindowInsets.Type.ime()).bottom
+                if (ime > 0) seen = true
+                // Hanya dipercaya kalau keyboard pernah terlaporkan di HP ini.
+                if (seen && ime != imeHeight) {
+                    imeHeight = ime
+                    v.post { applySize(ime > 0) }
+                }
+                v.onApplyWindowInsets(insets)
+            }
+        }
         header.setOnTouchListener { _, e ->
             doubleTap.onTouchEvent(e)
             if (full) return@setOnTouchListener true
