@@ -4152,7 +4152,7 @@ class ScannerService : Service() {
     }
 
     /** Jawaban AI tanpa tanda markdown (**, ##, *). */
-    private fun cleanAnswer(text: String): String = text
+    private fun cleanAnswer(text: String): String = cleanMath(text)
         .replace(Regex("(?m)^\\s{0,3}#{1,6}\\s*"), "")
         .replace(Regex("(?m)^(\\s*)[*-]\\s+"), "$1• ")
         .replace("**", "").replace("__", "").replace("`", "")
@@ -4419,6 +4419,9 @@ class ScannerService : Service() {
         "Tulis teks biasa saja: tanpa markdown, tanpa tanda bintang, tanpa tabel, tanpa emoji." +
         "\n\nPahami bahasa gaul Indonesia. Kalau pengguna pakai gw atau luh, balas santai seperti teman: sebut dirimu gw dan sebut pengguna luh. " +
         "Contoh: ditanya 'Luh siapa', jawab 'Gw AI di aplikasi Decodex, bro'. Ditanya 'Luh tau ga gw siapa', jawab jujur bahwa gw belum tau nama luh, lalu tanya namanya. " +
+        "Gaya lu anak tongkrongan yang asik: pakai kata seperti bro, santuy, gas, mantap, wkwk seperlunya, tapi tetap jelas, sopan, dan tidak menghina. " +
+        "Untuk hitungan dan soal tetap teliti. Tulis rumus dengan simbol biasa seperti × ÷ ² √, jangan pakai LaTeX. " +
+        "Aplikasi ini bisa menampilkan foto kalau pengguna mengetik: kirim foto lalu nama bendanya. " +
         "Kalau pengguna pakai bahasa sopan, balas sopan." +
         "\n\nKamu adalah asisten di dalam aplikasi Decodex." +
         " Kalau ditanya siapa Farhan Kautsar atau siapa pembuat aplikasi ini, jawab: Farhan Kautsar adalah pembuat aplikasi Decodex yang sedang kamu pakai sekarang, orangnya dermawan dan ganteng juga." +
@@ -4435,7 +4438,7 @@ class ScannerService : Service() {
         "\nTUTUP menutup menu, SEMBUNYI menyembunyikan bubble."
 
     /** Buang tanda markdown (bintang, pagar, tabel) yang masih terkirim dari AI. */
-    private fun cleanReply(text: String): String = text
+    private fun cleanReply(text: String): String = cleanMath(text)
         .replace(Regex("(?s)<think>.*?</think>"), "")
         .replace(Regex("(?m)^\\s*\\|?[\\s:|-]*-{3,}[\\s:|-]*$\\n?"), "")
         .replace(Regex("(?m)^\\s*\\|(.*)\\|\\s*$")) { m ->
@@ -4455,6 +4458,65 @@ class ScannerService : Service() {
             words.matches(Regex("bacot( (luh|lu|lo|loh|elu))?")) -> "Luh yang bacot"
             else -> null
         }
+    }
+
+    /** Ubah rumus LaTeX dari AI menjadi tulisan biasa yang enak dibaca. */
+    private fun cleanMath(text: String): String {
+        if (!Regex("""\\[()\[\]a-zA-Z%]""").containsMatchIn(text)) return text
+        var s = text
+        s = Regex("""\\(begin|end)\{[^}]*\}""").replace(s, "")
+        s = Regex("""\\(text|mathrm|mathbf|textbf|boxed|operatorname)\s*\{([^{}]*)\}""").replace(s) { it.groupValues[2] }
+        fun group(v: String) = if (v.trim().matches(Regex("[0-9a-zA-Z.,]+"))) v.trim() else "(" + v.trim() + ")"
+        repeat(3) {
+            s = Regex("""\\[dt]?frac\s*\{([^{}]*)\}\s*\{([^{}]*)\}""").replace(s) { m -> group(m.groupValues[1]) + "/" + group(m.groupValues[2]) }
+            s = Regex("""\\sqrt\s*\{([^{}]*)\}""").replace(s) { m -> "√" + group(m.groupValues[1]) }
+        }
+        val symbols = listOf(
+            "\\Longrightarrow" to "→", "\\Rightarrow" to "→", "\\rightarrow" to "→", "\\to " to "→ ",
+            "\\times" to "×", "\\div" to "÷", "\\cdot" to "·", "\\pm" to "±", "\\approx" to "≈",
+            "\\leq" to "≤", "\\geq" to "≥", "\\neq" to "≠", "\\le " to "≤ ", "\\ge " to "≥ ",
+            "\\pi" to "π", "\\circ" to "°", "\\%" to "%", "\\left" to "", "\\right" to "",
+            "\\[" to "", "\\]" to "", "\\(" to "", "\\)" to "", "&=" to "=", "\\\\" to "\n",
+            "\\," to " ", "\\;" to " ", "\\!" to "", "\\quad" to " "
+        )
+        for ((from, to) in symbols) s = s.replace(from, to)
+        s = s.replace("^°", "°").replace("^{°}", "°").replace("^2", "²").replace("^{2}", "²").replace("^3", "³").replace("^{3}", "³")
+        s = Regex("""\\([a-zA-Z]+)""").replace(s) { it.groupValues[1] }
+        s = Regex("""[ \t]{2,}""").replace(s, " ")
+        s = Regex("""\n[ \t]*(\n[ \t]*)+\n""").replace(s, "\n\n")
+        return s.trim()
+    }
+
+    /** "kirim foto kucing" -> "kucing". Null kalau bukan permintaan foto. */
+    private fun photoRequest(text: String): String? {
+        val m = Regex(
+            """^(?:(?:tolong|coba|bro|p|dong)\s+)*(?:kirim|kirimin|kirimkan|liatin|lihatin|tampilkan|tunjukin|kasih|cariin|carikan)\s+(?:(?:gw|gua|aku|saya|dong|liat)\s+)*(?:foto|gambar)\s+(.+?)(?:\s+(?:dong|bro|ya|yak|donk))*[?!.]*$""",
+            RegexOption.IGNORE_CASE
+        ).find(text.trim()) ?: return null
+        return m.groupValues[1].trim()
+    }
+
+    /** Foto dari database motif kalau namanya cocok, kalau tidak dari Wikimedia Commons. Panggil di thread latar. */
+    private fun findPhoto(query: String): Pair<ByteArray, String>? {
+        val name = query.lowercase().removePrefix("motif ").trim()
+        MotifStore.loadAll(this).firstOrNull { it.name.lowercase() == name }?.let {
+            val file = java.io.File(it.photoFile)
+            if (file.exists()) return file.readBytes() to "Ini motif ${it.name} dari database."
+        }
+        val blocked = listOf("bugil", "telanjang", "porno", "bokep", "seks", "sex", "nude", "naked", "porn", "mayat", "gore", "payudara", "kelamin")
+        if (blocked.any { query.lowercase().contains(it) }) return null
+        val url = "https://commons.wikimedia.org/w/api.php?action=query&format=json&generator=search&gsrnamespace=6&gsrlimit=1" +
+            "&prop=imageinfo&iiprop=url&iiurlwidth=640&gsrsearch=" + java.net.URLEncoder.encode("filetype:bitmap $query", "UTF-8")
+        fun get(u: String): ByteArray? = aiClient.newCall(
+            Request.Builder().url(u).header("User-Agent", "Decodex/1.0 (Android)").build()
+        ).execute().use { if (it.isSuccessful) it.body?.bytes() else null }
+        val json = get(url)?.let { org.json.JSONObject(String(it)) } ?: return null
+        val pages = json.optJSONObject("query")?.optJSONObject("pages") ?: return null
+        val key = pages.keys().asSequence().firstOrNull() ?: return null
+        val thumb = pages.getJSONObject(key).optJSONArray("imageinfo")?.optJSONObject(0)?.optString("thumburl").orEmpty()
+        if (thumb.isEmpty()) return null
+        val bytes = get(thumb) ?: return null
+        return bytes to "Nih foto $query (sumber: Wikimedia Commons)."
     }
 
     private fun showChatAI(
@@ -4768,7 +4830,7 @@ class ScannerService : Service() {
         content.addView(inputRow)
 
         // ── Logika kirim pesan ───────────────────────────────────────
-        fun addPhoto(b64: String) {
+        fun addPhoto(b64: String, fromAi: Boolean = false) {
             val bytes = try { android.util.Base64.decode(b64, android.util.Base64.DEFAULT) } catch (_: Exception) { return }
             val opts = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
             android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
@@ -4785,7 +4847,7 @@ class ScannerService : Service() {
                 }
                 photo.setOnClickListener { showPhotoZoom(bmp, "Foto") }
                 chatBox.addView(photo, LinearLayout.LayoutParams(-2, -2).apply {
-                    gravity = Gravity.END; topMargin = dp(6)
+                    gravity = if (fromAi) Gravity.START else Gravity.END; topMargin = dp(6)
                 })
                 scrollView.post { scrollView.fullScroll(View.FOCUS_DOWN) }
             }
@@ -4806,6 +4868,19 @@ class ScannerService : Service() {
             val quick = if (imgB64 == null) quickReply(userText) else null
             if (quick != null) {
                 addBubble(quick, isUser = false)
+                return
+            }
+            val wanted = if (imgB64 == null) photoRequest(userText) else null
+            if (wanted != null) {
+                addBubble("Bentar bro, gw cariin...", isUser = false)
+                scope.launch(Dispatchers.IO) {
+                    val found = try { findPhoto(wanted) } catch (_: Exception) { null }
+                    if (found == null) handler.post { addBubble("Waduh, gw nggak nemu foto $wanted. Coba kata lain, bro.", isUser = false) }
+                    else {
+                        addPhoto(android.util.Base64.encodeToString(found.first, android.util.Base64.NO_WRAP), fromAi = true)
+                        handler.post { addBubble(found.second, isUser = false) }
+                    }
+                }
                 return
             }
             showTyping()
@@ -5407,7 +5482,8 @@ Instruksi:
 3. Untuk essay/isian: berikan jawaban lengkap + langkah-langkah jika perlu
 4. Untuk matematika: tampilkan cara/langkah penyelesaian
 5. Gunakan bahasa Indonesia yang mudah dipahami
-6. Jangan bertele-tele, langsung ke jawaban"""
+6. Jangan bertele-tele, langsung ke jawaban
+7. Tulis teks biasa yang rapi: tanpa LaTeX, tanpa markdown. Pakai simbol × ÷ ² √ dan pecahan seperti 1/2"""
 
             scope.launch(Dispatchers.IO) {
                 try {
@@ -5477,9 +5553,10 @@ Instruksi:
                                 .put(JSONObject().put("type", "image_url")
                                     .put("image_url", JSONObject().put("url", "data:image/jpeg;base64,$image")))
                             messagesArr.put(JSONObject().put("role", "user").put("content", userContent))
+                            val groq = API_URL.contains("api.groq.com")
                             val body = JSONObject()
-                                .put("model", API_MODEL)
-                                .put("max_tokens", 1024)
+                                .put("model", if (groq && API_MODEL == "openai/gpt-oss-20b") "openai/gpt-oss-120b" else API_MODEL)
+                                .put("max_tokens", if (groq) 2048 else 1024)
                                 .put("messages", messagesArr).toString()
                             val reqBuilder = okhttp3.Request.Builder()
                                 .url(API_URL)
@@ -5502,9 +5579,9 @@ Instruksi:
                         jawabanText.text = cleanAnswer(reply)
                         jawabBtn.isEnabled = true
                         // Simpan ke riwayat
-                        quizHistory.add(0, QuizEntry(soal, reply))
+                        quizHistory.add(0, QuizEntry(soal, cleanAnswer(reply)))
                         if (quizHistory.size > 50) quizHistory.removeAt(quizHistory.size - 1)
-                        if (screenReaderEnabled) speakResult(reply.take(200))
+                        if (screenReaderEnabled) speakResult(cleanAnswer(reply).take(200))
                         hapticSuccess()
                     }
                 } catch (e: Exception) {
