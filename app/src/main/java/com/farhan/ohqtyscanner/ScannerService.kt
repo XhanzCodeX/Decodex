@@ -2851,76 +2851,41 @@ class ScannerService : Service() {
             background = rounded(menuBackground(), currentAccent(), 2)
         }
 
-        // ── Header Opsi A: icon box kiri + teks vertikal kanan ──────────
+        // Header: logo DECODEX di kiri atas, judul di kanannya.
+        val pal = currentPal()
         val accent = currentAccent()
-        val bgColor = menuBackground()
-        val iconBox = TextView(this).apply {
-            text = "◈"
-            textSize = 20f
-            gravity = Gravity.CENTER
-            setTextColor(accent)
-            setShadowLayer(dp(10).toFloat(), 0f, 0f, accent)
-            background = GradientDrawable().apply {
-                setColor(Color.argb(40, Color.red(accent), Color.green(accent), Color.blue(accent)))
-                setStroke(dp(1), Color.argb(80, Color.red(accent), Color.green(accent), Color.blue(accent)))
-                // border hanya sisi kanan (efek separator)
-            }
-            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
-        }
-        val textCol = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), 0, 0, 0)
-            layoutParams = LinearLayout.LayoutParams(0, dp(48), 1f)
-        }
-        textCol.addView(GlitchTextView(this).apply {
-            text = "HASIL SCAN • PER ITEM"
-            textSize = 13.5f
-            setTextColor(accent)
-            typeface = android.graphics.Typeface.create("monospace", android.graphics.Typeface.BOLD)
-            setShadowLayer(dp(6).toFloat(), 0f, 0f, accent)
-            letterSpacing = .04f
-        })
-        textCol.addView(TextView(this).apply {
-            text = "Decodex  ·  IQ02 INQUIRY RESULT"
-            textSize = 9f
-            setTextColor(Color.argb(120, Color.red(accent), Color.green(accent), Color.blue(accent)))
-            letterSpacing = .10f
-            setPadding(0, dp(3), 0, 0)
-        })
+        container.background = Ui.grad(
+            intArrayOf(Ui.mix(pal.bg, pal.surfaceHi, 0.55f), pal.bgDeep),
+            GradientDrawable.Orientation.TOP_BOTTOM, dp(20).toFloat(), Ui.alpha(accent, 130), dp(1)
+        )
         val headerRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(
-                    Color.argb(0xFF,
-                        (Color.red(bgColor) * 1.6f).toInt().coerceAtMost(255),
-                        (Color.green(bgColor) * 1.6f).toInt().coerceAtMost(255),
-                        (Color.blue(bgColor) * 1.6f).toInt().coerceAtMost(255)),
-                    bgColor
-                )
-            ).also {
-                it.cornerRadii = floatArrayOf(
-                    dp(11).toFloat(), dp(11).toFloat(),
-                    dp(11).toFloat(), dp(11).toFloat(),
-                    0f, 0f, 0f, 0f
-                )
-            }
-            layoutParams = LinearLayout.LayoutParams(-1, -2)
+            setPadding(dp(2), 0, 0, dp(12))
         }
-        headerRow.addView(iconBox)
-        headerRow.addView(textCol)
-        container.addView(headerRow)
-
-        // Garis pemisah tipis di bawah header
-        container.addView(android.view.View(this).apply {
-            background = GradientDrawable(
-                GradientDrawable.Orientation.LEFT_RIGHT,
-                intArrayOf(accent, Color.argb(60, Color.red(accent), Color.green(accent), Color.blue(accent)), Color.TRANSPARENT)
-            )
-            layoutParams = LinearLayout.LayoutParams(-1, dp(1)).also { it.bottomMargin = dp(10) }
+        headerRow.addView(android.widget.ImageView(this).apply {
+            setImageBitmap(Logo.themed(resources, accent))
+            scaleType = android.widget.ImageView.ScaleType.FIT_START
+            adjustViewBounds = true
+        }, LinearLayout.LayoutParams(dp(108), -2))
+        val textCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.END
+        }
+        textCol.addView(TextView(this).apply {
+            text = "Hasil Scan"; textSize = 15f
+            setTextColor(pal.text)
+            typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
         })
+        textCol.addView(TextView(this).apply {
+            text = "Per item  ·  IQ02 Inquiry"; textSize = 10f
+            setTextColor(Ui.alpha(accent, 210))
+            setPadding(0, dp(2), 0, 0)
+        })
+        headerRow.addView(textCol, LinearLayout.LayoutParams(0, -2, 1f).also { it.marginStart = dp(10) })
+        container.addView(headerRow)
+        container.addView(android.view.View(this).apply { setBackgroundColor(Ui.alpha(accent, 70)) },
+            LinearLayout.LayoutParams(-1, dp(1)).also { it.bottomMargin = dp(12) })
 
         // ── Parse summary jadi baris item + total ───────────────────
         val lines = summary.trim().split("\n")
@@ -2929,10 +2894,10 @@ class ScannerService : Service() {
 
         // Label section
         val sectionLabel = TextView(this).apply {
-            text = "RINCIAN PER ITEM"
+            text = "RINCIAN  ·  ${itemLines.count { it.isNotBlank() }} ITEM"
             textSize = 9f
             setTextColor(Color.argb(140, Color.red(accent), Color.green(accent), Color.blue(accent)))
-            typeface = android.graphics.Typeface.create("monospace", android.graphics.Typeface.BOLD)
+            typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
             letterSpacing = .18f
             layoutParams = LinearLayout.LayoutParams(-1, -2).also { it.bottomMargin = dp(6) }
         }
@@ -2950,11 +2915,11 @@ class ScannerService : Service() {
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(10), dp(8), dp(10), dp(8))
+                setPadding(dp(12), dp(11), dp(12), dp(11))
                 background = GradientDrawable().apply {
-                    setColor(Color.argb(30, Color.red(accent), Color.green(accent), Color.blue(accent)))
-                    cornerRadius = dp(8).toFloat()
-                    setStroke(dp(1), Color.argb(45, Color.red(accent), Color.green(accent), Color.blue(accent)))
+                    setColor(pal.surface)
+                    cornerRadius = dp(12).toFloat()
+                    setStroke(dp(1), Ui.alpha(pal.text, 24))
                 }
                 layoutParams = LinearLayout.LayoutParams(-1, -2).also { it.bottomMargin = dp(5) }
             }
@@ -2974,7 +2939,7 @@ class ScannerService : Service() {
                 text = itemName
                 textSize = 12f
                 setTextColor(Ui.alpha(currentPal().text, 210))
-                typeface = android.graphics.Typeface.create("monospace", android.graphics.Typeface.NORMAL)
+                typeface = android.graphics.Typeface.create("sans-serif", android.graphics.Typeface.NORMAL)
                 layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
             })
             // Tanda =
@@ -2989,8 +2954,7 @@ class ScannerService : Service() {
                 text = itemQty
                 textSize = 13f
                 setTextColor(accent)
-                typeface = android.graphics.Typeface.create("monospace", android.graphics.Typeface.BOLD)
-                setShadowLayer(dp(4).toFloat(), 0f, 0f, accent)
+                typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
                 gravity = Gravity.END
             })
             itemListLayout.addView(row)
@@ -3035,22 +2999,15 @@ class ScannerService : Service() {
                     text = "TOTAL KESELURUHAN"
                     textSize = 9f
                     setTextColor(Color.argb(160, Color.red(accent), Color.green(accent), Color.blue(accent)))
-                    typeface = android.graphics.Typeface.create("monospace", android.graphics.Typeface.BOLD)
+                    typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
                     letterSpacing = .12f
                 })
                 addView(TextView(this@ScannerService).apply {
                     text = totalQty
                     textSize = 24f
                     setTextColor(accent)
-                    typeface = android.graphics.Typeface.create("monospace", android.graphics.Typeface.BOLD)
-                    setShadowLayer(dp(10).toFloat(), 0f, 0f, accent)
+                    typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
                 })
-            })
-            totalBox.addView(TextView(this).apply {
-                text = "◈"
-                textSize = 28f
-                setTextColor(Color.argb(60, Color.red(accent), Color.green(accent), Color.blue(accent)))
-                setShadowLayer(dp(6).toFloat(), 0f, 0f, accent)
             })
             container.addView(totalBox)
         }
@@ -4818,21 +4775,25 @@ class ScannerService : Service() {
         })
         val previewImg = android.widget.ImageView(this).apply {
             scaleType = android.widget.ImageView.ScaleType.CENTER_CROP
-            background = Ui.rect(Ui.alpha(accent, 40), dp(10).toFloat(), Ui.alpha(accent, 150), dp(1))
-            setPadding(dp(2), dp(2), dp(2), dp(2))
+            background = Ui.rect(pal.surfaceHi, dp(12).toFloat())
+            clipToOutline = true // foto ikut sudut membulat
+            foreground = Ui.rect(Color.TRANSPARENT, dp(12).toFloat(), Ui.alpha(accent, 170), dp(1))
         }
         val previewRemove = TextView(this).apply {
-            text = "✕"; textSize = 13f; gravity = Gravity.CENTER
-            setTextColor(pal.text)
-            background = Ui.rect(Ui.alpha(pal.surfaceHi, 230), dp(14).toFloat(), Ui.alpha(accent, 90), dp(1))
+            text = "✕"; textSize = 9.5f; gravity = Gravity.CENTER
+            setTextColor(pal.onAccent)
+            background = Ui.rect(accent, dp(10).toFloat())
         }
         val previewRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(dp(10), dp(8), dp(10), 0)
             background = Ui.rect(Ui.alpha(pal.bgDeep, 230), 0f)
             visibility = View.GONE
-            addView(previewImg, LinearLayout.LayoutParams(dp(60), dp(60)))
-            addView(previewRemove, LinearLayout.LayoutParams(dp(28), dp(28)).also { it.marginStart = dp(6) })
+            // Tombol silang kecil menempel di pojok kanan atas foto.
+            addView(FrameLayout(this@ScannerService).apply {
+                addView(previewImg, FrameLayout.LayoutParams(dp(58), dp(58), Gravity.BOTTOM or Gravity.START))
+                addView(previewRemove, FrameLayout.LayoutParams(dp(20), dp(20), Gravity.TOP or Gravity.END))
+            }, LinearLayout.LayoutParams(dp(66), dp(66)))
         }
         fun showPreview(b64: String?) {
             val bytes = b64?.let { try { android.util.Base64.decode(it, android.util.Base64.DEFAULT) } catch (_: Exception) { null } }
@@ -4842,7 +4803,16 @@ class ScannerService : Service() {
             previewImg.setOnClickListener { showPhotoZoom(bmp, "Foto") }
             previewRow.visibility = View.VISIBLE
         }
-        previewRemove.setOnClickListener { pendingImageBase64 = null; showPreview(null) }
+        previewRemove.setOnClickListener {
+            themedDialogWindow(
+                title = "Hapus foto?", icon = IconView.Icon.CLOSE, widthDp = 250,
+                message = "Foto ini batal dikirim.",
+                actions = listOf(
+                    DialogAction("Batal", style = 0),
+                    DialogAction("Hapus", style = 2, action = { pendingImageBase64 = null; showPreview(null) })
+                )
+            )
+        }
         content.addView(previewRow)
         content.addView(inputRow)
 
