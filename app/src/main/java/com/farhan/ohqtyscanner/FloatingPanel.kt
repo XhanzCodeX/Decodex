@@ -224,8 +224,10 @@ class FloatingPanel(
     }
 
     private fun inGrip(e: MotionEvent): Boolean {
-        val pad = dp(8f)
-        return e.x >= grip.left - pad && e.x <= grip.right + pad && e.y >= grip.top - pad && e.y <= grip.bottom + pad
+        if (fullW > 0) return false // layar penuh: tidak ada resize, pojok milik tombol di bawahnya
+        // Area sentuh dibuat hanya di ujung pojok supaya tidak menyerobot tombol di dekatnya.
+        val inset = dp(10f)
+        return e.x >= grip.left + inset && e.y >= grip.top + inset
     }
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean { scaleDetector.onTouchEvent(ev); return super.dispatchTouchEvent(ev) }

@@ -4152,7 +4152,7 @@ class ScannerService : Service() {
     }
 
     /** Jawaban AI tanpa tanda markdown (**, ##, *). */
-    private fun cleanAnswer(text: String): String = cleanMath(text)
+    private fun cleanAnswer(text: String): String = cleanMath(text.replace(Regex("(?s)<think>.*?</think>"), ""))
         .replace(Regex("(?m)^\\s{0,3}#{1,6}\\s*"), "")
         .replace(Regex("(?m)^(\\s*)[*-]\\s+"), "$1• ")
         .replace("**", "").replace("__", "").replace("`", "")
@@ -4462,28 +4462,45 @@ class ScannerService : Service() {
 
     /** Ubah rumus LaTeX dari AI menjadi tulisan biasa yang enak dibaca. */
     private fun cleanMath(text: String): String {
-        if (!Regex("""\\[()\[\]a-zA-Z%]""").containsMatchIn(text)) return text
-        var s = text
-        s = Regex("""\\(begin|end)\{[^}]*\}""").replace(s, "")
-        s = Regex("""\\(text|mathrm|mathbf|textbf|boxed|operatorname)\s*\{([^{}]*)\}""").replace(s) { it.groupValues[2] }
-        fun group(v: String) = if (v.trim().matches(Regex("[0-9a-zA-Z.,]+"))) v.trim() else "(" + v.trim() + ")"
-        repeat(3) {
-            s = Regex("""\\[dt]?frac\s*\{([^{}]*)\}\s*\{([^{}]*)\}""").replace(s) { m -> group(m.groupValues[1]) + "/" + group(m.groupValues[2]) }
-            s = Regex("""\\sqrt\s*\{([^{}]*)\}""").replace(s) { m -> "√" + group(m.groupValues[1]) }
-        }
-        val symbols = listOf(
-            "\\Longrightarrow" to "→", "\\Rightarrow" to "→", "\\rightarrow" to "→", "\\to " to "→ ",
-            "\\times" to "×", "\\div" to "÷", "\\cdot" to "·", "\\pm" to "±", "\\approx" to "≈",
-            "\\leq" to "≤", "\\geq" to "≥", "\\neq" to "≠", "\\le " to "≤ ", "\\ge " to "≥ ",
-            "\\pi" to "π", "\\circ" to "°", "\\%" to "%", "\\left" to "", "\\right" to "",
-            "\\[" to "", "\\]" to "", "\\(" to "", "\\)" to "", "&=" to "=", "\\\\" to "\n",
-            "\\," to " ", "\\;" to " ", "\\!" to "", "\\quad" to " "
+        if (!Regex("""\\[()\[\]]|\\(d?t?frac|times|text|boxed|equiv|pmod|bmod|sqrt|cdot|sum|begin|binom)""").containsMatchIn(text)) return text
+        val sup = "0123456789+-n()".zip("⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻ⁿ⁽⁾").toMap()
+        val words = mapOf(
+            "times" to "×", "div" to "÷", "cdot" to "·", "pm" to "±", "approx" to "≈", "equiv" to "≡",
+            "neq" to "≠", "ne" to "≠", "leq" to "≤", "le" to "≤", "geq" to "≥", "ge" to "≥", "to" to "→",
+            "rightarrow" to "→", "Rightarrow" to "→", "Longrightarrow" to "→", "implies" to "→", "pi" to "π",
+            "circ" to "°", "dots" to "…", "ldots" to "…", "cdots" to "…", "bmod" to "mod", "mod" to "mod",
+            "sum" to "Σ", "infty" to "∞", "theta" to "θ", "alpha" to "α", "beta" to "β", "Delta" to "Δ",
+            "therefore" to "Jadi", "left" to "", "right" to "", "quad" to " ", "qquad" to " ", "displaystyle" to ""
         )
-        for ((from, to) in symbols) s = s.replace(from, to)
-        s = s.replace("^°", "°").replace("^{°}", "°").replace("^2", "²").replace("^{2}", "²").replace("^3", "³").replace("^{3}", "³")
-        s = Regex("""\\([a-zA-Z]+)""").replace(s) { it.groupValues[1] }
+        fun group(v: String): String {
+            val x = v.trim()
+            return if (x.matches(Regex("""[\w.,⁰¹²³⁴⁵⁶⁷⁸⁹ⁿ]+"""))) x else "($x)"
+        }
+        var s = Regex("""\\(begin|end)\{[^\}]*\}""").replace(text, "")
+        s = s.replace("\\\\", "\n")
+        s = Regex("""\^\{?\\circ\}?""").replace(s, "°")
+        s = Regex("""\^(?:\{([^\{\}]*)\}|(\d))""").replace(s) { m ->
+            val v = m.groupValues[1].ifEmpty { m.groupValues[2] }.trim()
+            if (v.all { it in sup }) v.map { sup.getValue(it) }.joinToString("") else "^" + group(v)
+        }
+        s = Regex("""_\{([^\{\}]*)\}""").replace(s) { "_" + it.groupValues[1] }
+        val arg = """(?:\{([^\{\}]*)\}|([0-9a-zA-Z]))"""
+        repeat(4) {
+            s = Regex("""\\(?:text|mathrm|mathbf|textbf|boxed|operatorname|mbox)\s*\{([^\{\}]*)\}""").replace(s) { it.groupValues[1] }
+            s = Regex("""\\pmod\s*\{([^\{\}]*)\}""").replace(s) { "(mod " + it.groupValues[1] + ")" }
+            s = Regex("""\\[dt]?frac\s*""" + arg + """\s*""" + arg).replace(s) { m ->
+                group(m.groupValues[1].ifEmpty { m.groupValues[2] }) + "/" + group(m.groupValues[3].ifEmpty { m.groupValues[4] })
+            }
+            s = Regex("""\\sqrt\s*\{([^\{\}]*)\}""").replace(s) { "√" + group(it.groupValues[1]) }
+        }
+        // Nama perintah dicocokkan utuh, jadi \pmod tidak lagi terbaca sebagai \pm.
+        s = Regex("""\\([a-zA-Z]+)""").replace(s) { words[it.groupValues[1]] ?: it.groupValues[1] }
+        s = Regex("""\\[\[\]()]""").replace(s, "")
+        s = Regex("""\\([,;: ])""").replace(s, " ").replace("\\!", "")
+        s = Regex("""\\([%\{\}#_&])""").replace(s) { it.groupValues[1] }
+        s = s.replace("&=", "=").replace("&", "").replace("{", "").replace("}", "")
         s = Regex("""[ \t]{2,}""").replace(s, " ")
-        s = Regex("""\n[ \t]*(\n[ \t]*)+\n""").replace(s, "\n\n")
+        s = Regex("""\n\s*\n\s*\n+""").replace(s, "\n\n")
         return s.trim()
     }
 
@@ -5472,7 +5489,7 @@ class ScannerService : Service() {
             jawabanText.text = "⏳ AI sedang menjawab…"
             jawabBtn.isEnabled = false
             val vision = listOf("googleapis.com", "anthropic.com", "api.openai.com", "openrouter.ai")
-                .any { API_URL.contains(it) }
+                .any { API_URL.contains(it) } || API_URL.contains("api.groq.com")
             val image = if (vision) soalImage else null
 
             val systemPrompt = """Kamu adalah asisten pintar yang ahli menjawab berbagai soal pelajaran.
@@ -5483,7 +5500,10 @@ Instruksi:
 4. Untuk matematika: tampilkan cara/langkah penyelesaian
 5. Gunakan bahasa Indonesia yang mudah dipahami
 6. Jangan bertele-tele, langsung ke jawaban
-7. Tulis teks biasa yang rapi: tanpa LaTeX, tanpa markdown. Pakai simbol × ÷ ² √ dan pecahan seperti 1/2"""
+7. Tulis teks biasa yang rapi: tanpa LaTeX, tanpa markdown. Pakai simbol × ÷ ² √, pangkat seperti 7^2026, dan pecahan seperti 1/2
+8. Kalau soal berupa gambar, salin dulu soalnya persis (perhatikan pangkat, indeks, dan tanda), baru jawab
+9. Baris pertama jawaban berisi hasil akhirnya, lalu langkah singkat bernomor. Jawab hanya yang ditanyakan
+10. Periksa ulang hitungan sebelum menjawab. Kalau soal terpotong atau tidak terbaca, katakan dan minta scan ulang, jangan menebak"""
 
             scope.launch(Dispatchers.IO) {
                 try {
@@ -5554,10 +5574,18 @@ Instruksi:
                                     .put("image_url", JSONObject().put("url", "data:image/jpeg;base64,$image")))
                             messagesArr.put(JSONObject().put("role", "user").put("content", userContent))
                             val groq = API_URL.contains("api.groq.com")
+                            val model = if (groq && image != null) "qwen/qwen3.8-27b"
+                                else if (groq && API_MODEL == "openai/gpt-oss-20b") "openai/gpt-oss-120b" else API_MODEL
                             val body = JSONObject()
-                                .put("model", if (groq && API_MODEL == "openai/gpt-oss-20b") "openai/gpt-oss-120b" else API_MODEL)
-                                .put("max_tokens", if (groq) 2048 else 1024)
-                                .put("messages", messagesArr).toString()
+                                .put("model", model)
+                                .put("max_tokens", if (groq) 4096 else 2048)
+                                .put("messages", messagesArr)
+                                .apply {
+                                    if (groq) put("temperature", 0.1)
+                                    // Model penalaran diminta berpikir lebih lama supaya hitungannya teliti.
+                                    if (groq && model.startsWith("openai/gpt-oss")) put("reasoning_effort", "high")
+                                }
+                                .toString()
                             val reqBuilder = okhttp3.Request.Builder()
                                 .url(API_URL)
                                 .header("Authorization", "Bearer $API_KEY")
@@ -5568,10 +5596,18 @@ Instruksi:
                             }
                             val resp = client.newCall(reqBuilder.post(body.toRequestBody("application/json".toMediaType())).build()).execute()
                             val rb = resp.body?.string() ?: ""
-                            if (resp.isSuccessful)
-                                JSONObject(rb).getJSONArray("choices").getJSONObject(0)
-                                    .getJSONObject("message").getString("content")
-                            else aiError(resp.code, rb, API_KEY, API_URL)
+                            fun content(json: String) = JSONObject(json).getJSONArray("choices").getJSONObject(0)
+                                .getJSONObject("message").getString("content")
+                            if (resp.isSuccessful) content(rb)
+                            else if (groq && image != null && soalOcr.isNotBlank()) {
+                                // Model gambar gagal: coba lagi memakai teks hasil baca layar.
+                                messagesArr.put(1, JSONObject().put("role", "user").put("content", "Soal:\n$soal\n$soalOcr"))
+                                val retry = JSONObject().put("model", "openai/gpt-oss-120b").put("max_tokens", 4096)
+                                    .put("temperature", 0.1).put("messages", messagesArr).toString()
+                                val second = client.newCall(reqBuilder.post(retry.toRequestBody("application/json".toMediaType())).build()).execute()
+                                val rb2 = second.body?.string() ?: ""
+                                if (second.isSuccessful) content(rb2) else aiError(second.code, rb2, API_KEY, API_URL)
+                            } else aiError(resp.code, rb, API_KEY, API_URL)
                         }
                     }
 
@@ -5674,7 +5710,7 @@ Instruksi:
             }
             val canSee = listOf("googleapis.com", "anthropic.com", "api.openai.com", "openrouter.ai")
                 .any { API_URL.contains(it) }
-            if (soalImage != null && !canSee) {
+            if (soalImage != null && !canSee && !API_URL.contains("api.groq.com")) {
                 if (soalOcr.isBlank()) {
                     jawabanText.text = "⚠ Provider ini tidak bisa membaca gambar dan teksnya tidak terbaca. Potong ulang atau pakai Gemini."
                     return@setOnClickListener
