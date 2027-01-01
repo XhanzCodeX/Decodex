@@ -132,6 +132,7 @@ class ScannerService : Service() {
         /** Aksi notifikasi untuk menyembunyikan / menampilkan logo floating. */
         const val ACTION_TOGGLE_BUBBLE = "com.farhan.ohqtyscanner.TOGGLE_BUBBLE"
         @Volatile var pickerClosed: (() -> Unit)? = null
+        @Volatile var voiceResult: ((String) -> Unit)? = null
         const val ACTION_MEDIA_PICKED = "com.farhan.ohqtyscanner.MEDIA_PICKED"
     }
 
@@ -209,6 +210,7 @@ class ScannerService : Service() {
         if (!screenReaderEnabled) return   // toggle SCREEN READER harus benar-benar mematikan suara
         ttsSpeakingUntil = android.os.SystemClock.uptimeMillis() + 12000   // pengaman bila callback tak datang
         try { speechRecognizer?.cancel() } catch (_: Exception) {}
+        tts?.setPitch(1f); tts?.setSpeechRate(1f)
         tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "scan_result")
     }
     private fun hapticPattern(pattern: LongArray) {
@@ -1067,8 +1069,8 @@ class ScannerService : Service() {
 
         // ── Panel ─────────────────────────────────────────────────────
         val rain = MatrixRainView(this).apply {
-            alpha = if (menuStyle >= 7) 0.16f else 0f
-            visibility = if (menuStyle >= 7) View.VISIBLE else View.GONE
+            alpha = if (menuStyle in 7..9) 0.16f else 0f
+            visibility = if (menuStyle in 7..9) View.VISIBLE else View.GONE
             frameDelay = 120L
             setColor(accent)
         }
@@ -1076,7 +1078,7 @@ class ScannerService : Service() {
             setPadding(dp(12), dp(12), dp(5), dp(5))
         }
         val newPanel = FloatingPanel(
-            this, rain, content, grip, baseW, dp(if (menuStyle >= 7) 6 else 24).toFloat(), accent, pal.accent2, menuScale
+            this, rain, content, grip, baseW, dp(if (menuStyle in 7..9) 6 else if (menuStyle == 12) 30 else 24).toFloat(), accent, pal.accent2, menuScale
         ) { s, done -> onPanelScaled(s, done) }
         newPanel.background = Ui.grad(
             intArrayOf(
@@ -4493,6 +4495,57 @@ class ScannerService : Service() {
         return bytes to "Nih foto $query (sumber: Wikimedia Commons)."
     }
 
+    /** Gaya suara ala anime: suara TTS HP yang diubah tinggi dan temponya. */
+    private val animeVoices = listOf(
+        Triple("Kawaii", 1.85f, 1.1f), Triple("Genki", 1.6f, 1.28f), Triple("Tsundere", 1.45f, 1.05f),
+        Triple("Senpai", 0.72f, 0.95f), Triple("Mati", 0f, 0f)
+    )
+
+    private fun animeVoice(): String =
+        getSharedPreferences("voice", Context.MODE_PRIVATE).getString("anime", "Kawaii") ?: "Kawaii"
+
+    private fun speakAnime(text: String) {
+        val v = animeVoices.firstOrNull { it.first == animeVoice() } ?: return
+        if (v.second <= 0f) return
+        // Emoji tidak dibacakan.
+        val clean = text.replace(Regex("[\\p{So}\\p{Cs}]"), "").take(600)
+        ttsSpeakingUntil = android.os.SystemClock.uptimeMillis() + 20000
+        try { speechRecognizer?.cancel() } catch (_: Exception) {}
+        tts?.setPitch(v.second)
+        tts?.setSpeechRate(v.third)
+        tts?.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "anime")
+    }
+
+    private fun showVoicePicker() {
+        themedDialogWindow(
+            title = "Suara AI", icon = IconView.Icon.SPARKLE, widthDp = 260,
+            actions = listOf(DialogAction("Tutup", style = 0)),
+            body = { dismiss ->
+                val pal = currentPal()
+                LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    animeVoices.forEach { voice ->
+                        val chosen = voice.first == animeVoice()
+                        addView(TextView(this@ScannerService).apply {
+                            text = if (chosen) "✓  ${voice.first}" else voice.first
+                            textSize = 13f; gravity = Gravity.CENTER
+                            setTextColor(if (chosen) pal.onAccent else pal.text)
+                            setPadding(dp(8), dp(11), dp(8), dp(11))
+                            background = Ui.rect(
+                                if (chosen) pal.accent else Ui.alpha(pal.accent, 24),
+                                dp(12).toFloat(), Ui.alpha(pal.accent, 100), dp(1)
+                            )
+                            setOnClickListener {
+                                getSharedPreferences("voice", Context.MODE_PRIVATE).edit().putString("anime", voice.first).apply()
+                                dismiss { speakAnime("Halo, ini suara aku sekarang.") }
+                            }
+                        }, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = dp(8) })
+                    }
+                }
+            }
+        )
+    }
+
     private fun showChatAI(
         prefillImage: String? = null,
         prefillImageMime: String = "image/jpeg",
@@ -4608,8 +4661,13 @@ class ScannerService : Service() {
         content.addView(scrollView)
 
         // Helper: tambah bubble chat
+        var speakNext = false // balasan dibacakan kalau pertanyaannya lewat suara
         fun addBubble(raw: String, isUser: Boolean) {
             val text = if (isUser) raw else cleanReply(raw)
+            if (!isUser && speakNext) {
+                speakNext = false
+                handler.post { speakAnime(text) }
+            }
             handler.post {
                 // Avatar / label kecil di atas bubble AI
                 if (!isUser) {
@@ -4770,6 +4828,13 @@ class ScannerService : Service() {
         }
         sendBtn.addView(IconView(this, IconView.Icon.CHEVRON, pal.onAccent, 2.7f),
             FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER))
+        // Mikrofon: ketuk untuk ngomong, tahan untuk pilih suara.
+        val micBtn = TextView(this).apply {
+            text = "🎤"; textSize = 17f; gravity = Gravity.CENTER
+            background = Ui.rect(Ui.alpha(accent, 40), dp(13).toFloat(), Ui.alpha(accent, 90), dp(1))
+            setOnLongClickListener { showVoicePicker(); true }
+        }
+        inputRow.addView(micBtn, LinearLayout.LayoutParams(dp(42), dp(42)).also { it.marginStart = dp(6) })
         inputRow.addView(sendBtn, LinearLayout.LayoutParams(dp(46), dp(46)).also {
             it.bottomMargin = dp(1)
         })
@@ -4852,7 +4917,7 @@ class ScannerService : Service() {
             if (imgB64 != null) addPhoto(imgB64)
             if (userText.isNotEmpty()) addBubble(userText, isUser = true)
             // Sapaan singkat dijawab langsung tanpa memanggil AI.
-            val quick = if (imgB64 == null) quickReply(userText) else null
+            val quick = if (imgB64 == null && API_KEY.isNotBlank()) quickReply(userText) else null
             if (quick != null) {
                 addBubble(quick, isUser = false)
                 return
@@ -5022,6 +5087,21 @@ class ScannerService : Service() {
         }
 
         sendBtn.setOnClickListener { sendMessage() }
+        micBtn.setOnClickListener {
+            tts?.stop()
+            try { speechRecognizer?.cancel() } catch (_: Exception) {}
+            val win = it.rootView
+            voiceResult = { said ->
+                handler.post {
+                    speakNext = true
+                    inputField.setText(said)
+                    sendMessage()
+                }
+            }
+            pickerClosed = { handler.post { win.visibility = View.VISIBLE } }
+            win.visibility = View.GONE
+            launchMediaPick("voice", "voice")
+            }
         inputField.setOnEditorActionListener { _, actionId, _ ->
             if (actionId == android.view.inputmethod.EditorInfo.IME_ACTION_SEND) {
                 sendMessage(); true

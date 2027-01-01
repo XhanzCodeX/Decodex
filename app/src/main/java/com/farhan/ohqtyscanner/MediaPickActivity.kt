@@ -20,6 +20,7 @@ class MediaPickActivity : Activity() {
     private val reqCameraPermission = 4301
     private val reqCamera = 4302
     private val reqGallery = 4303
+    private val reqVoice = 4304
 
     private var cameraUri: Uri? = null
     private var purpose: String = "motif"
@@ -37,6 +38,7 @@ class MediaPickActivity : Activity() {
         when (mode) {
             "camera" -> ensureCameraPermissionThenLaunch()
             "gallery" -> launchGallery()
+            "voice" -> launchVoice()
             else -> finish()
         }
     }
@@ -77,6 +79,20 @@ class MediaPickActivity : Activity() {
         }
     }
 
+    private fun launchVoice() {
+        try {
+            val listen = Intent(android.speech.RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE_MODEL, android.speech.RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE, "id-ID")
+                putExtra(android.speech.RecognizerIntent.EXTRA_PROMPT, "Ngomong aja, bro")
+            }
+            startActivityForResult(listen, reqVoice)
+        } catch (_: Exception) {
+            android.widget.Toast.makeText(this, "HP ini tidak punya pengenal suara (aktifkan aplikasi Google).", android.widget.Toast.LENGTH_LONG).show()
+            finish()
+        }
+    }
+
     private fun launchCamera() {
         try {
             val dir = File(cacheDir, "motif_photos").apply { mkdirs() }
@@ -106,6 +122,11 @@ class MediaPickActivity : Activity() {
     @Deprecated("Compatibility callback")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == reqVoice) {
+            val said = data?.getStringArrayListExtra(android.speech.RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
+            if (resultCode == RESULT_OK && !said.isNullOrBlank()) ScannerService.voiceResult?.invoke(said)
+            ScannerService.voiceResult = null
+        }
         val resultUri: Uri? = when (requestCode) {
             reqCamera -> if (resultCode == RESULT_OK) cameraUri else null
             reqGallery -> if (resultCode == RESULT_OK) data?.data else null

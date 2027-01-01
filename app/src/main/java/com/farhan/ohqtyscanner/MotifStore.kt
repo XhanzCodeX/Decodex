@@ -603,41 +603,165 @@ object MotifStore {
         return Bitmap.createBitmap(px, w, h, Bitmap.Config.ARGB_8888)
     }
 
-    /** Ciri serat (LBP): tahan terhadap terang-gelap dan putaran foto. Hasil: 10 bagian, total 1. */
+    private const val N = 128
+    private val PARTS = intArrayOf(10, 10, 6, 12) // LBP halus, LBP kasar, kerapatan serat, arah serat
+
+    private fun blur(src: FloatArray, sigma: Float): FloatArray {
+        val r = (sigma * 4f + 0.5f).toInt()
+        val k = FloatArray(2 * r + 1) { kotlin.math.exp(-((it - r) * (it - r)) / (2f * sigma * sigma)) }
+        val sum = k.sum()
+        fun edge(i: Int) = if (i < 0) -i - 1 else if (i >= N) 2 * N - 1 - i else i
+        val tmp = FloatArray(N * N)
+        val out = FloatArray(N * N)
+        for (y in 0 until N) for (x in 0 until N) {
+            var v = 0f
+            for (j in -r..r) v += src[y * N + edge(x + j)] * k[j + r]
+            tmp[y * N + x] = v / sum
+        }
+        for (y in 0 until N) for (x in 0 until N) {
+            var v = 0f
+            for (j in -r..r) v += tmp[edge(y + j) * N + x] * k[j + r]
+            out[y * N + x] = v / sum
+        }
+        return out
+    }
+
+    /** Metode Tan-Triggs: gelap diangkat, bayangan dan noise dibuang, kontras disamakan. */
+    private fun evenLight(gray: FloatArray): FloatArray {
+        val g = FloatArray(N * N) { Math.pow(gray[it] / 255.0, 0.4).toFloat() }
+        val fine = blur(g, 1f)
+        val wide = blur(g, 4f)
+        val d = FloatArray(N * N) { fine[it] - wide[it] }
+        fun normalize(limit: Float) {
+            var s = 0.0
+            for (v in d) s += Math.pow(minOf(limit, kotlin.math.abs(v)).toDouble(), 0.2)
+            val div = Math.pow(s / d.size, 5.0).toFloat() + 1e-9f
+            for (i in d.indices) d[i] /= div
+        }
+        normalize(Float.MAX_VALUE)
+        normalize(10f)
+        for (i in d.indices) d[i] = 10f * kotlin.math.tanh(d[i] / 10f)
+        return d
+    }
+
+    private fun lbp(img: FloatArray, radius: Int, threshold: Float, out: FloatArray, start: Int) {
+        val r = radius
+        val around = intArrayOf(-r * N - r, -r * N, -r * N + r, r, r * N + r, r * N, r * N - r, -r)
+        for (y in r until N - r) for (x in r until N - r) {
+            val i = y * N + x
+            var bits = 0
+            for (k in 0 until 8) if (img[i + around[k]] > img[i] + threshold) bits = bits or (1 shl k)
+            val turned = ((bits shr 1) or (bits shl 7)) and 0xFF
+            val code = if (Integer.bitCount(bits xor turned) <= 2) Integer.bitCount(bits) else 9
+            out[start + code] += 1f
+        }
+    }
+
+    private fun fft(re: DoubleArray, im: DoubleArray) {
+        var j = 0
+        for (i in 1 until N) {
+            var bit = N shr 1
+            while (j and bit != 0) { j = j xor bit; bit = bit shr 1 }
+            j = j or bit
+            if (i < j) {
+                re[i] = re[j].also { re[j] = re[i] }
+                im[i] = im[j].also { im[j] = im[i] }
+            }
+        }
+        var len = 2
+        while (len <= N) {
+            val step = -2.0 * Math.PI / len
+            for (s in 0 until N step len) for (k in 0 until len / 2) {
+                val c = kotlin.math.cos(step * k)
+                val sn = kotlin.math.sin(step * k)
+                val a = s + k
+                val b = a + len / 2
+                val xr = re[b] * c - im[b] * sn
+                val xi = re[b] * sn + im[b] * c
+                re[b] = re[a] - xr; im[b] = im[a] - xi
+                re[a] += xr; im[a] += xi
+            }
+            len *= 2
+        }
+    }
+
+    /** Spektrum frekuensi: seberapa rapat seratnya (6 pita) dan ke mana arahnya (12 sudut). */
+    private fun spectrum(img: FloatArray, out: FloatArray, start: Int) {
+        val mean = img.average()
+        val re = Array(N) { y -> DoubleArray(N) { x -> img[y * N + x] - mean } }
+        val im = Array(N) { DoubleArray(N) }
+        for (y in 0 until N) fft(re[y], im[y])
+        val cr = DoubleArray(N)
+        val ci = DoubleArray(N)
+        val edges = intArrayOf(2, 5, 9, 15, 24, 40, 64)
+        for (x in 0 until N) {
+            for (y in 0 until N) { cr[y] = re[y][x]; ci[y] = im[y][x] }
+            fft(cr, ci)
+            val fx = if (x < N / 2) x else x - N
+            for (y in 0 until N) {
+                val fy = if (y < N / 2) y else y - N
+                val power = (cr[y] * cr[y] + ci[y] * ci[y]).toFloat()
+                val radius = kotlin.math.hypot(fx.toDouble(), fy.toDouble())
+                for (band in 0 until 6) if (radius >= edges[band] && radius < edges[band + 1]) out[start + band] += power
+                if (radius >= 2 && radius < 48) {
+                    var angle = kotlin.math.atan2(fy.toDouble(), fx.toDouble()) % Math.PI
+                    if (angle < 0) angle += Math.PI
+                    out[start + 6 + (angle / Math.PI * 12).toInt() % 12] += power
+                }
+            }
+        }
+    }
+
+    /** Ciri serat motif yang tahan gelap, bayangan, dan putaran. */
     private fun grain(bitmap: Bitmap): FloatArray {
         val side = (minOf(bitmap.width, bitmap.height) * 0.7f).toInt().coerceAtLeast(1)
         val center = Bitmap.createBitmap(bitmap, (bitmap.width - side) / 2, (bitmap.height - side) / 2, side, side)
-        val n = 128
-        val px = IntArray(n * n)
-        smoothDownscale(center, n, n).getPixels(px, 0, n, 0, 0, n, n)
-        val gray = IntArray(n * n) { i ->
-            val p = px[i]
-            (((p shr 16) and 0xFF) + ((p shr 8) and 0xFF) + (p and 0xFF)) / 3
+        val px = IntArray(N * N)
+        smoothDownscale(center, N, N).getPixels(px, 0, N, 0, 0, N, N)
+        val gray = FloatArray(N * N) {
+            val p = px[it]
+            (((p shr 16) and 0xFF) + ((p shr 8) and 0xFF) + (p and 0xFF)) / 3f
         }
-        val around = intArrayOf(-n - 1, -n, -n + 1, 1, n + 1, n, n - 1, -1)
-        val hist = FloatArray(10)
-        for (y in 1 until n - 1) for (x in 1 until n - 1) {
-            val i = y * n + x
-            var bits = 0
-            // +4: bintik noise kamera (terutama di foto gelap) tidak dihitung sebagai serat.
-            for (k in 0 until 8) if (gray[i + around[k]] > gray[i] + 4) bits = bits or (1 shl k)
-            val turned = ((bits shr 1) or (bits shl 7)) and 0xFF
-            val code = if (Integer.bitCount(bits xor turned) <= 2) Integer.bitCount(bits) else 9
-            hist[code] += 1f
+        val even = evenLight(gray)
+        // Rata-rata 2x2 meredam sisa bintik kamera sebelum pola dibaca.
+        val soft = FloatArray(N * N) {
+            val x = it % N
+            val y = it / N
+            val left = maxOf(x - 1, 0)
+            val up = maxOf(y - 1, 0)
+            (even[it] + even[y * N + left] + even[up * N + x] + even[up * N + left]) / 4f
         }
-        val total = ((n - 2) * (n - 2)).toFloat()
-        for (i in hist.indices) hist[i] /= total
-        return hist
+        val out = FloatArray(PARTS.sum())
+        lbp(soft, 1, 0.15f, out, 0)
+        lbp(soft, 3, 0.3f, out, 10)
+        spectrum(even, out, 20)
+        var start = 0
+        for (size in PARTS) {
+            var total = 0f
+            for (i in start until start + size) total += out[i]
+            if (total > 0f) for (i in start until start + size) out[i] /= total
+            start += size
+        }
+        // Arah serat diputar ke arah terkuat, supaya foto miring 90 derajat tetap sama.
+        val angles = out.copyOfRange(26, 38)
+        var peak = 0
+        for (i in angles.indices) if (angles[i] > angles[peak]) peak = i
+        for (i in 0 until 12) out[26 + i] = angles[(i + peak) % 12]
+        return out
     }
 
-    /** Selisih dua ciri serat (chi-square), 0 = sama, 1 = beda total. */
+    /** Selisih dua ciri serat (rata-rata chi-square per bagian), 0 = sama, 1 = beda total. */
     private fun grainDistance(a: FloatArray, b: FloatArray): Float {
+        var start = 0
         var sum = 0f
-        for (i in a.indices) {
-            val s = a[i] + b[i]
-            if (s > 0f) sum += (a[i] - b[i]) * (a[i] - b[i]) / s
+        for (size in PARTS) {
+            for (i in start until start + size) {
+                val s = a[i] + b[i]
+                if (s > 0f) sum += (a[i] - b[i]) * (a[i] - b[i]) / s / 2f
+            }
+            start += size
         }
-        return sum / 2f
+        return sum / PARTS.size
     }
 
     /** Untuk ukur warna & tekstur cukup versi kecil, supaya hemat memori saat database besar. */
@@ -688,7 +812,7 @@ object MotifStore {
                     // Warna polos: nilai dari warnanya saja. Selain itu pola dulu, warna
                     // mengurangi skor di atas toleransi 3 (pengaruh lampu).
                     if (bothSolid) color * 0.04f
-                    else patternGap + grainGap * 0.35f + (color - 5f).coerceAtLeast(0f) * 0.02f +
+                    else patternGap + grainGap * 0.45f + (color - 5f).coerceAtLeast(0f) * 0.02f +
                         (if (mismatch) 0.2f else 0f)
                 }
                 m to (gap.coerceAtMost(1f) * 1000).toInt()
